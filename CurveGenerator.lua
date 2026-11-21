@@ -1,6 +1,6 @@
 -- @description CurveGenerator
 -- @author Ed
--- @version 1.0.1
+-- @version 1.0.2
 -- @provides [main] .
 -- @about
 --   # CurveGenerator — Haptic Curve Generator
@@ -10,22 +10,28 @@
 --   Godot 4 (Curve .tres).
 --
 --   UI: curve preview, drag points to edit, right-click to add/delete,
---   Export button.
---   Controls: left-drag = move point | right-click point = delete |
---   right-click empty = add | Esc = close
---   Sliders: resolution (samples/sec) and total curve duration (time-stretch)
+--   box-select to grab many points at once, Export button.
+--   Controls: left-drag = move point | left-drag empty = box-select |
+--   drag a selected point = move whole selection | right-click point =
+--   delete (selected point = delete selection) | right-click empty = add |
+--   Esc = close
+--   Sliders: resolution (samples/sec), total curve duration (time-stretch)
+--   and gain (vertical scale of all point values)
 --
 --   Uses REAPER's built-in gfx window (no ReaImGui needed). js_ReaScriptAPI
 --   is optional (native save dialog).
 -- @changelog
+--   v1.0.2
+--   - Box-select multiple points (left-drag empty plot area), move or delete them together
 --   v1.0
 --   - Initial release
 
 -- Turns a REAPER audio item into a haptic feedback curve and exports it for:
 --   Unreal (Time,Value CSV) / Unity (AnimationCurve JSON) / Godot 4 (Curve .tres)
 -- UI: curve preview, drag points to edit, right-click to add/delete, Export button.
--- Controls: left-drag = move point | right-click point = delete | right-click empty = add | Esc = close
--- Sliders: resolution (samples/sec) and total curve duration (time-stretch)
+-- Controls: left-drag = move point | left-drag empty = box-select | drag selection = move it |
+--   right-click point = delete (selection = delete all selected) | right-click empty = add | Esc = close
+-- Sliders: resolution (samples/sec), total curve duration (time-stretch), gain (vertical scale)
 
 local M = {}
 
@@ -110,6 +116,7 @@ end
 
 local points, item_len = sample_points(take, rate)
 local duration = item_len -- curve span in seconds, adjustable via slider
+local gain = 1 -- vertical scale applied to every point value
 
 -------------------------------------------------------------------------------
 -- UI
@@ -121,6 +128,11 @@ local fmt = 1
 local drag_idx, drag_slider
 local prev_left, prev_right = false, false
 local mx, my = 0, 0
+local sel, sel_n = {}, 0 -- selected point indices (structural edits clear this)
+local box -- rubber band {x0,y0,x1,y1} while dragging on empty plot area
+local gdrag -- group-drag anchor {y0=, v0={idx->start value}}
+
+local function clear_sel() sel, sel_n = {}, 0 end
 
 local FORMATS = {
   { name = "Unreal (CSV)", ext = ".csv", file = "force_feedback_curve.csv",
@@ -150,17 +162,34 @@ local function resample()
   local s = duration / item_len
   for _, p in ipairs(pts) do p.t = p.t * s end
   points = pts
+  gain = 1 -- fresh samples are raw; the old scale no longer describes them
+  clear_sel()
+end
+
+-- Destructive vertical scale: each tick multiplies by the ratio to the previous
+-- gain, so a drag from 1 to N ends up scaling by N exactly. Raising gain clips
+-- at 1.0 and lowering cannot un-clip, same as any other edit. Floor of 0.05
+-- (not 0) so a drag to the far left cannot zero the curve irrecoverably.
+local function set_gain(newg)
+  newg = math.max(0.05, newg)
+  local s = newg / gain
+  for _, p in ipairs(points) do p.v = M.clamp(p.v * s, 0, 1) end
+  gain = newg
 end
 
 local SLIDERS = {
-  { id = "rate", label = "Resolution", x = 12, y = 68, w = 380,
+  { id = "rate", label = "Resolution", x = 12, y = 68, w = 300,
     min = 5, max = 240, get = function() return rate end,
     set = function(v) rate = math.floor(v + 0.5) end,
     display = function(v) return string.format("%d Hz", math.floor(v + 0.5)) end },
-  { id = "dur", label = "Duration", x = 420, y = 68, w = 380,
+  { id = "dur", label = "Duration", x = 330, y = 68, w = 300,
     min = item_len * 0.25, max = item_len * 4,
     get = function() return duration end, set = set_duration,
     display = function(v) return n(v) .. "s" end },
+  { id = "gain", label = "Gain", x = 648, y = 68, w = 300,
+    min = 0.05, max = 2,
+    get = function() return gain end, set = set_gain,
+    display = function(v) return string.format("%.2fx", v) end },
 }
 
 local function to_x(t) return PL.x + (t / duration) * PL.w end
@@ -240,25 +269,69 @@ local function handle_mouse(left, right)
         return
       end
     end
-    if my > BAR then drag_idx = nearest(mx, my) end
+    if my > BAR then
+      local i = nearest(mx, my)
+      if i then
+        if sel[i] then
+          local v0 = {}
+          for k in pairs(sel) do v0[k] = points[k].v end
+          gdrag = { y0 = my, v0 = v0 }
+        else
+          clear_sel() -- a click on an unselected point starts a fresh single-point drag
+          drag_idx = i
+        end
+      else
+        box = { x0 = mx, y0 = my, x1 = mx, y1 = my }
+      end
+    end
   elseif left and drag_slider then
     drag_slider.set(slider_value(drag_slider))
+  elseif left and box then
+    box.x1, box.y1 = mx, my
+  elseif left and gdrag then
+    -- shift the whole selection by one delta, clamped so the group keeps its shape
+    local d, lo, hi = from_y(my) - from_y(gdrag.y0), -math.huge, math.huge
+    for _, v in pairs(gdrag.v0) do
+      if -v > lo then lo = -v end
+      if 1 - v < hi then hi = 1 - v end
+    end
+    d = M.clamp(d, lo, hi)
+    for k, v in pairs(gdrag.v0) do points[k].v = v + d end
   elseif left and drag_idx then
     move_point(drag_idx, mx, my)
   elseif not left then
+    if box then
+      local x0, x1 = math.min(box.x0, box.x1), math.max(box.x0, box.x1)
+      local y0, y1 = math.min(box.y0, box.y1), math.max(box.y0, box.y1)
+      clear_sel()
+      for i, p in ipairs(points) do
+        local px, py = to_x(p.t), to_y(p.v)
+        if px >= x0 and px <= x1 and py >= y0 and py <= y1 then sel[i], sel_n = true, sel_n + 1 end
+      end
+      box = nil -- a click with no drag selects nothing, i.e. deselects
+    end
     if drag_slider then
       if drag_slider.id == "rate" then resample() end -- resample once on release, not per tick
       drag_slider = nil
     end
-    drag_idx = nil
+    drag_idx, gdrag = nil, nil
   end
 
   if right and not prev_right and my > BAR then
     local i = nearest(mx, my)
-    if i then
+    if i and sel_n > 0 and sel[i] then
+      if #points - sel_n >= 2 then
+        for k = #points, 1, -1 do
+          if sel[k] then table.remove(points, k) end
+        end
+        clear_sel()
+      end
+    elseif i then
       if #points > 2 then table.remove(points, i) end
+      clear_sel()
     else
       add_point(from_x(mx), from_y(my))
+      clear_sel()
     end
   end
 end
@@ -295,8 +368,18 @@ local function draw()
 
   for i, p in ipairs(points) do
     local hot = (i == hover)
-    gfx.set(hot and 1 or 0.4, hot and 0.8 or 0.6, 1, 1)
-    gfx.circle(to_x(p.t), to_y(p.v), hot and 7 or 5, true, true)
+    if sel[i] then gfx.set(1, 0.65, 0.2, 1)
+    else gfx.set(hot and 1 or 0.4, hot and 0.8 or 0.6, 1, 1) end
+    gfx.circle(to_x(p.t), to_y(p.v), (hot or sel[i]) and 7 or 5, true, true)
+  end
+
+  if box then
+    local x0, y0 = math.min(box.x0, box.x1), math.min(box.y0, box.y1)
+    local x1, y1 = math.max(box.x0, box.x1), math.max(box.y0, box.y1)
+    gfx.set(1, 0.8, 0.3, 0.2)
+    gfx.rect(x0, y0, x1 - x0, y1 - y0, true)
+    gfx.set(1, 0.8, 0.3, 1)
+    gfx.rect(x0, y0, x1 - x0, y1 - y0, false)
   end
 
   local labels = { fmt = "Format: " .. FORMATS[fmt].name, export = "Export...", rescan = "Rescan audio" }
@@ -325,8 +408,10 @@ local function draw()
 
   gfx.set(0.7, 0.7, 0.75, 1)
   gfx.x, gfx.y = 12, H - 22
-  local info = string.format("%d points @ %dHz  |  L-drag: move  |  R-click point: delete  |  R-click empty: add  |  Esc: close",
+  local info = string.format(
+    "%d points @ %dHz  |  L-drag: move  |  L-drag empty: box-select  |  R-click point: delete  |  R-click empty: add  |  Esc: close",
     #points, rate)
+  if sel_n > 0 then info = string.format("%d selected   %s", sel_n, info) end
   if hover and points[hover] then
     info = string.format("t=%ss v=%s   %s", n(points[hover].t), n(points[hover].v), info)
   end

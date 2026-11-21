@@ -66,6 +66,10 @@
         <description>Turns a REAPER audio item into a haptic feedback curve and exports it for Unreal (CSV), Unity (AnimationCurve JSON) or Godot 4 (.tres)</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="1.0.2" author="Ed" time="2026-11-21T13:18:31Z">
+        <changelog><![CDATA[Box-select multiple points and move or delete them together.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/CurveGenerator.lua</source>
+      </version>
       <version name="1.0.1" author="Ed" time="2026-11-16T20:00:00Z">
         <changelog><![CDATA[Godot 4 .tres export now uses the real Curve format. Cancel in save dialog no longer re-prompts.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/CurveGenerator.lua</source>
