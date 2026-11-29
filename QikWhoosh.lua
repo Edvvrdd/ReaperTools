@@ -1,6 +1,6 @@
 -- @description QikWhoosh
 -- @author Ed
--- @version 2.0.0
+-- @version 2.1.0
 -- @provides [main] .
 -- [effect] SoundDesignTools/QikWhoosh.jsfx
 -- @about
@@ -15,6 +15,11 @@
 --
 --   Requires ReaImGui.
 -- @changelog
+--   v2.1.0
+--   - Peak volume slider; button to pass the pan through center at the peak.
+--   - Granulator Options window with Apply to Children.
+--   - Granulator goes only on the first layer of child tracks (e.g. ReaBlender
+--     band folders, after the filter), not on bucket tracks.
 --   v2.0.0
 --   - Rewritten: the item-scattering engine is gone. A small granulator JSFX
 --     (QikWhoosh.jsfx) does the granular work in real time; this script only
@@ -78,7 +83,7 @@ local function save(k) r.SetExtState(SECTION, "v2_" .. k, tostring(S[k]), true) 
 -- (the ReaBlender band folders, or plain child tracks when there are no sub-folders).
 local function get_target()
   local tr = r.GetSelectedTrack(0, 0)
-  if not tr or r.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") ~= 1 then return nil, {} end
+  if not tr or r.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") ~= 1 then return nil, {}, {} end
   local leaves, kids, depth = {}, {}, 1
   local i, n = r.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER"), r.CountTracks(0)
   while i < n and depth > 0 do
@@ -468,7 +473,7 @@ local function loop()
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
   r.ImGui_SetNextWindowSizeConstraints(ctx, 480, 600, 4000, 4000)
-  local vis, open = r.ImGui_Begin(ctx, "QikWhoosh v2.0.0", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, open = r.ImGui_Begin(ctx, "QikWhoosh v2.1.0", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
     panel_header()
     local bw = (r.ImGui_GetContentRegionAvail(ctx) - 8) / 2

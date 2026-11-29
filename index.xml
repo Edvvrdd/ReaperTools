@@ -23,9 +23,13 @@
     </reapack>
     <reapack name="QikWhoosh.lua" type="script" desc="QikWhoosh — whoosh volume/pan envelopes">
       <metadata>
-        <description>Whoosh envelope tool: select a folder track, shape a Volume + Pan curve in a small window, and write it as native track envelopes over the time selection or the child items. Adds the QikWhoosh Granulator JSFX to every child track. Requires ReaImGui.</description>
+        <description>Whoosh envelope tool: select a folder track, shape a Volume + Pan curve in a small window, and write it as native track envelopes over the time selection or the child items. Adds the QikWhoosh Granulator JSFX to the first-layer child tracks. Requires ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="2.1.0" author="Ed" time="2026-11-29T15:00:00Z">
+        <changelog><![CDATA[Peak volume slider; pan-through-center-at-peak button; Granulator Options window with Apply to Children; granulator now only goes on first-layer child tracks (e.g. ReaBlender band folders), not buckets.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
+      </version>
       <version name="2.0.0" author="Ed" time="2026-11-29T00:00:00Z">
         <changelog><![CDATA[Rewritten: item-scattering engine removed. A small granulator JSFX does the granular work in real time; the script only writes Volume and Pan envelopes on the folder track and adds the granulator to its child tracks.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
