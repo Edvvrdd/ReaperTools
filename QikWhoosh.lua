@@ -43,9 +43,10 @@ local C = {
   Pan = 0xE0A030FF, Warn = 0xE06060FF,
 }
 
--- peak/hold: 0..1 of the span; attack/release: -1..1 curve tension;
--- min_db: volume floor; pan: -1 (L->R sweep) .. +1 (R->L sweep)
-local D = { peak = 0.5, hold = 0, attack = 0.5, release = 0.5, min_db = -30, pan = 0 }
+-- peak: 0..1 of the span; hold: 0..0.5 of the span; attack/release: -1..1 curve
+-- tension; min_db: volume floor; pan0/pan1: pan at the start/end of the span,
+-- -1..1 in REAPER's pan-envelope domain (+ = left/up, - = right/down, 0 = center)
+local D = { peak = 0.5, hold = 0, attack = 0.5, release = 0.5, min_db = -30, pan0 = 0, pan1 = 0 }
 local S = {}
 for k, v in pairs(D) do S[k] = tonumber(r.GetExtState(SECTION, "v2_" .. k)) or v end
 
@@ -197,11 +198,14 @@ local function apply_envelopes()
       local low = S.min_db <= -59 and 0.0 or r.ScaleToEnvelopeMode(mode, 10 ^ (S.min_db / 20))
       write_env(vol, low, top, low, t0, t1)
     end
-    local pan = get_env(parent, "Pan", 40407)
-    if pan then
-      -- REAPER's pan envelope is mirrored: start value has the sign of the knob
-      local a, sign = math.abs(S.pan), S.pan < 0 and 1 or -1
-      write_env(pan, a * sign, 0, -a * sign, t0, t1)
+    if S.pan0 ~= 0 or S.pan1 ~= 0 or r.GetTrackEnvelopeByName(parent, "Pan") then
+      local pan = get_env(parent, "Pan", 40407)
+      if pan then -- straight line from the start value to the end value
+        r.DeleteEnvelopePointRange(pan, t0 - 0.001, t1 + 0.001)
+        r.InsertEnvelopePoint(pan, t0, S.pan0, 0, 0, false, true)
+        r.InsertEnvelopePoint(pan, t1, S.pan1, 0, 0, false, true)
+        r.Envelope_SortPoints(pan)
+      end
     end
     r.SetOnlyTrackSelected(parent)
     for _, tr in ipairs(sel) do if valid(tr) then r.SetTrackSelected(tr, true) end end
@@ -213,12 +217,12 @@ end
 -- UI
 ---------------------------------------------------------------------
 
-local W, H = 620, 640
-local L = { gutter = 8, vol_h = 150, pan_h = 60, apply_h = 40 }
+local W, H = 640, 680
+local L = { gutter = 8, canvas_h = 300, info_h = 44, apply_h = 40, pad = 14, edge = 40 }
 
 local THEME_VARS, THEME_COLORS = 0, 0
 local function push_theme()
-  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_WindowPadding(), 14, 12)
+  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_WindowPadding(), L.pad, 12)
   r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), 8, 5)
   r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_ItemSpacing(), L.gutter, 7)
   r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_WindowRounding(), 0)
@@ -242,49 +246,140 @@ local function pop_theme()
   r.ImGui_PopStyleVar(ctx, THEME_VARS)
 end
 
--- full-width slider, label inside the format; right-click resets
-local function slider(key, label, lo, hi, scale, fmt)
-  r.ImGui_SetNextItemWidth(ctx, -1)
-  local ch, v = r.ImGui_SliderDouble(ctx, "##" .. key, S[key] * scale, lo, hi, label .. "   " .. fmt)
-  if r.ImGui_IsItemClicked(ctx, 1) then S[key] = D[key]; save(key) return end
-  if ch then S[key] = v / scale; save(key) end
-end
+local drag -- "peak" | "rise" | "fall" | "pan0" | "pan1" while a handle is held
+local drag_y0, drag_hold0 -- mouse y / hold value when a peak drag started
+local hover_msg = ""
 
-local function curve_line(dl, x0, y0, w, h, fn, col)
-  local px, py
-  for i = 0, 100 do
-    local t = i / 100
-    local x, y = x0 + t * w, y0 + h - clamp(fn(t), 0, 1) * h
-    if px then r.ImGui_DrawList_AddLine(dl, px, py, x, y, col, 2) end
-    px, py = x, y
-  end
-end
+local function save_all() for k in pairs(D) do save(k) end end
 
--- Volume curve on top, pan sweep below. Drag anywhere on it to move the peak.
-local function panel_plot()
-  r.ImGui_SeparatorText(ctx, "Curve (drag to move the peak)")
+local function near(mx, my, x, y, rx, ry) return math.abs(mx - x) < rx and math.abs(my - y) < ry end
+
+-- Diamond = the volume curve mirrored around the midline. Handles on it:
+--   dot (peak position / hold), triangles (attack / release curve),
+--   amber line ends (pan at the start / end of the span; up = left, down = right).
+local function panel_canvas()
+  r.ImGui_SeparatorText(ctx, "Whoosh")
   local w = r.ImGui_GetContentRegionAvail(ctx)
+  local h = L.canvas_h
   local x0, y0 = r.ImGui_GetCursorScreenPos(ctx)
-  local total = L.vol_h + L.gutter + L.pan_h
-  r.ImGui_InvisibleButton(ctx, "##plot", w, total)
-  if r.ImGui_IsItemActive(ctx) then
-    local mx = r.ImGui_GetMousePos(ctx)
-    S.peak = clamp((mx - x0) / w, 0, 1); save("peak")
-  end
+  r.ImGui_InvisibleButton(ctx, "##canvas", w, h)
+  local hovered = r.ImGui_IsItemHovered(ctx)
+  local mx, my = r.ImGui_GetMousePos(ctx)
+  local down, clicked = r.ImGui_IsMouseDown(ctx, 0), r.ImGui_IsMouseClicked(ctx, 0)
   local dl = r.ImGui_GetWindowDrawList(ctx)
-  local py0 = y0 + L.vol_h + L.gutter
-  r.ImGui_DrawList_AddRectFilled(dl, x0, y0, x0 + w, y0 + L.vol_h, C.FrameBg, 0)
-  r.ImGui_DrawList_AddRectFilled(dl, x0, py0, x0 + w, py0 + L.pan_h, C.FrameBg, 0)
-  local ps, pe = peak_bounds()
-  r.ImGui_DrawList_AddRectFilled(dl, x0 + ps * w, y0, x0 + math.max(pe, ps + 0.003) * w, y0 + total, 0xFFFFFF10, 0)
-  r.ImGui_DrawList_AddLine(dl, x0 + S.peak * w, y0, x0 + S.peak * w, y0 + total, C.TextDim)
-  r.ImGui_DrawList_AddLine(dl, x0, py0 + L.pan_h / 2, x0 + w, py0 + L.pan_h / 2, 0xFFFFFF18)
-  r.ImGui_DrawList_AddText(dl, x0 + 4, y0 + 2, C.TextDim, string.format("Volume (floor %.0f dB)", S.min_db))
-  r.ImGui_DrawList_AddText(dl, x0 + 4, py0 + 2, C.TextDim, "Pan  L")
-  r.ImGui_DrawList_AddText(dl, x0 + 4, py0 + L.pan_h - 16, C.TextDim, "R")
-  curve_line(dl, x0, y0, w, L.vol_h, function(t) return shape(t, 0, 1, 0) end, C.Accent)
-  local a, sign = math.abs(S.pan), S.pan < 0 and 1 or -1
-  curve_line(dl, x0, py0, w, L.pan_h, function(t) return 0.5 + 0.5 * shape(t, a * sign, 0, -a * sign) end, C.Pan)
+  local ymid = y0 + h / 2
+  local pan_r = h / 2 - 12 -- pan travel above/below the midline
+  local pan_x0, pan_x1 = x0 + 14, x0 + w - 14
+  local pan_y0 = ymid - S.pan0 * pan_r
+  local pan_y1 = ymid - S.pan1 * pan_r
+
+  local px = x0 + S.peak * w
+  local rx = 8 + S.hold * 80
+  local rise_x0 = x0 + L.edge
+  local rise_w = math.max(10, (px - rx - 20) - rise_x0)
+  local fall_x0 = px + rx + 20
+  local fall_w = math.max(10, (x0 + w - L.edge) - fall_x0)
+
+  if not down and drag then drag = nil; save_all() end
+  if clicked and hovered and not drag then
+    if near(mx, my, pan_x0, pan_y0, 12, 12) then drag = "pan0"
+    elseif near(mx, my, pan_x1, pan_y1, 12, 12) then drag = "pan1"
+    elseif near(mx, my, px, ymid, rx + 4, 12) then drag = "peak"; drag_y0, drag_hold0 = my, S.hold
+    elseif near(mx, my, rise_x0 + (1 - S.attack) / 2 * rise_w, ymid, 12, 12) then drag = "rise"
+    elseif near(mx, my, fall_x0 + (S.release + 1) / 2 * fall_w, ymid, 12, 12) then drag = "fall"
+    end
+  end
+  if drag == "peak" then
+    S.peak = clamp((mx - x0) / w, 0.01, 0.99)
+    S.hold = clamp(drag_hold0 + (drag_y0 - my) / h * 0.5, 0, 0.5)
+    px, rx = x0 + S.peak * w, 8 + S.hold * 80
+  elseif drag == "rise" then
+    S.attack = 1 - 2 * clamp((mx - rise_x0) / rise_w, 0, 1)
+  elseif drag == "fall" then
+    S.release = 2 * clamp((mx - fall_x0) / fall_w, 0, 1) - 1
+  elseif drag == "pan0" or drag == "pan1" then
+    local v = clamp((ymid - my) / pan_r, -1, 1)
+    if math.abs(v) < 0.06 then v = 0 end
+    S[drag] = v
+  end
+  pan_y0, pan_y1 = ymid - S.pan0 * pan_r, ymid - S.pan1 * pan_r
+  local rise_x = rise_x0 + (1 - S.attack) / 2 * rise_w
+  local fall_x = fall_x0 + (S.release + 1) / 2 * fall_w
+  if drag == "peak" then
+    rise_w = math.max(10, (px - rx - 20) - rise_x0)
+    fall_x0 = px + rx + 20
+    fall_w = math.max(10, (x0 + w - L.edge) - fall_x0)
+    rise_x = rise_x0 + (1 - S.attack) / 2 * rise_w
+    fall_x = fall_x0 + (S.release + 1) / 2 * fall_w
+  end
+
+  -- hover description (reserved pane below, so layout never shifts)
+  local active = drag or (hovered and (
+    near(mx, my, pan_x0, pan_y0, 12, 12) and "pan0" or near(mx, my, pan_x1, pan_y1, 12, 12) and "pan1"
+    or near(mx, my, px, ymid, rx + 4, 12) and "peak" or near(mx, my, rise_x, ymid, 12, 12) and "rise"
+    or near(mx, my, fall_x, ymid, 12, 12) and "fall"))
+  local function pan_txt(v)
+    return v == 0 and "center" or string.format("%.0f%% %s", math.abs(v) * 100, v > 0 and "left" or "right")
+  end
+  if active == "peak" then
+    hover_msg = string.format("Peak at %.0f%%, hold %.0f%%.\nDrag left/right to move the peak, up/down for hold.", S.peak * 100, S.hold * 100)
+  elseif active == "rise" then
+    hover_msg = "Attack curve.\nLeft = sharp rise, right = gradual rise."
+  elseif active == "fall" then
+    hover_msg = "Release curve.\nRight = sharp fall, left = gradual fall."
+  elseif active == "pan0" then
+    hover_msg = "Pan at the start: " .. pan_txt(S.pan0) .. ".\nDrag up = left, down = right. Keep at center to pan from the center."
+  elseif active == "pan1" then
+    hover_msg = "Pan at the end: " .. pan_txt(S.pan1) .. ".\nDrag up = left, down = right. Keep at center to pan to the center."
+  else
+    hover_msg = "Dot: peak and hold. Triangles: attack and release.\nAmber line ends: pan at the start and end (up = left, down = right)."
+  end
+
+  -- background, midline, L / R hints
+  r.ImGui_DrawList_AddRectFilled(dl, x0, y0, x0 + w, y0 + h, C.FrameBg, 0)
+  r.ImGui_DrawList_AddLine(dl, x0, ymid, x0 + w, ymid, 0xFFFFFF14)
+  r.ImGui_DrawList_AddText(dl, x0 + 6, y0 + 4, C.TextDim, "L")
+  r.ImGui_DrawList_AddText(dl, x0 + 6, y0 + h - 18, C.TextDim, "R")
+
+  -- diamond body: top edge = +vol, bottom edge = -vol
+  local SEG, half_h = 64, h / 2 - 24
+  local top, bot = {}, {}
+  for i = 0, SEG do
+    local t = i / SEG
+    local v = clamp(shape(t, 0, 1, 0), 0, 1)
+    top[#top + 1] = x0 + t * w; top[#top + 1] = ymid - v * half_h
+    bot[#bot + 1] = x0 + t * w; bot[#bot + 1] = ymid + v * half_h
+  end
+  for i = 1, SEG do
+    local a, b = i * 2 - 1, i * 2
+    r.ImGui_DrawList_AddTriangleFilled(dl, top[a], top[b], bot[a], bot[b], top[a + 2], top[b + 2], 0x59BFFF30)
+    r.ImGui_DrawList_AddTriangleFilled(dl, top[a + 2], top[b + 2], bot[a], bot[b], bot[a + 2], bot[b + 2], 0x59BFFF30)
+  end
+  local outline = {}
+  for i = 1, #top do outline[#outline + 1] = top[i] end
+  for i = #bot - 1, 1, -2 do outline[#outline + 1] = bot[i]; outline[#outline + 1] = bot[i + 1] end
+  outline[#outline + 1] = top[1]; outline[#outline + 1] = top[2]
+  r.ImGui_DrawList_AddPolyline(dl, r.new_array(outline), 0x59BFFFCC, 0, 2)
+
+  -- pan line through the middle, straight between its two ends
+  r.ImGui_DrawList_AddLine(dl, pan_x0, pan_y0, pan_x1, pan_y1, 0xE0A03044, 4)
+  r.ImGui_DrawList_AddLine(dl, pan_x0, pan_y0, pan_x1, pan_y1, C.Pan, 1.5)
+  r.ImGui_DrawList_AddCircleFilled(dl, pan_x0, pan_y0, 6, C.Pan)
+  r.ImGui_DrawList_AddCircleFilled(dl, pan_x1, pan_y1, 6, C.Pan)
+
+  -- peak dot + hint triangles
+  r.ImGui_DrawList_AddEllipseFilled(dl, px, ymid, rx, 8, 0x2E7FB4FF)
+  r.ImGui_DrawList_AddEllipse(dl, px, ymid, rx + 2, 10, C.Accent, 0, 0, 1.5)
+  local s, off = 4, 8 + 6
+  r.ImGui_DrawList_AddTriangleFilled(dl, px, ymid - off - s, px - s, ymid - off + s, px + s, ymid - off + s, C.Accent)
+  r.ImGui_DrawList_AddTriangleFilled(dl, px, ymid + off + s, px - s, ymid + off - s, px + s, ymid + off - s, C.Accent)
+
+  -- attack (<) and release (>) triangles
+  local ts = 8
+  r.ImGui_DrawList_AddTriangleFilled(dl, rise_x - ts, ymid, rise_x + ts, ymid - ts, rise_x + ts, ymid + ts, 0x2E7FB4FF)
+  r.ImGui_DrawList_AddTriangleFilled(dl, rise_x - ts + 3, ymid, rise_x + ts - 3, ymid - ts + 4, rise_x + ts - 3, ymid + ts - 4, C.Accent)
+  r.ImGui_DrawList_AddTriangleFilled(dl, fall_x + ts, ymid, fall_x - ts, ymid - ts, fall_x - ts, ymid + ts, 0x2E7FB4FF)
+  r.ImGui_DrawList_AddTriangleFilled(dl, fall_x + ts - 3, ymid, fall_x - ts + 3, ymid - ts + 4, fall_x - ts + 3, ymid + ts - 4, C.Accent)
 end
 
 local function panel_header()
@@ -305,22 +400,24 @@ end
 local function loop()
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
-  r.ImGui_SetNextWindowSizeConstraints(ctx, 480, 520, 4000, 4000)
+  r.ImGui_SetNextWindowSizeConstraints(ctx, 480, 600, 4000, 4000)
   local vis, open = r.ImGui_Begin(ctx, "QikWhoosh v2.0.0", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
     panel_header()
-    local bw = r.ImGui_GetContentRegionAvail(ctx)
-    if r.ImGui_Button(ctx, "Add Granulator to Children", bw, 0) then todo = add_granulators end
+    if r.ImGui_Button(ctx, "Add Granulator to Children", -1, 0) then todo = add_granulators end
 
-    panel_plot()
+    panel_canvas()
 
-    r.ImGui_SeparatorText(ctx, "Shape")
-    slider("peak", "Peak Position", 0, 100, 100, "%.0f%%")
-    slider("hold", "Hold", 0, 100, 100, "%.0f%%")
-    slider("attack", "Attack Curve", -100, 100, 100, "%.0f%%")
-    slider("release", "Release Curve", -100, 100, 100, "%.0f%%")
-    slider("min_db", "Volume Floor", -60, -6, 1, "%.0f dB")
-    slider("pan", "Pan Sweep (- = L to R, + = R to L)", -100, 100, 100, "%.0f%%")
+    -- reserved-height description pane
+    local y = r.ImGui_GetCursorPosY(ctx)
+    r.ImGui_TextDisabled(ctx, hover_msg)
+    r.ImGui_SetCursorPosY(ctx, y + L.info_h)
+
+    r.ImGui_SeparatorText(ctx, "Volume")
+    r.ImGui_SetNextItemWidth(ctx, -1)
+    local ch, v = r.ImGui_SliderDouble(ctx, "##min_db", S.min_db, -60, -6, "Floor   %.0f dB")
+    if r.ImGui_IsItemClicked(ctx, 1) then S.min_db = D.min_db; save("min_db") end
+    if ch then S.min_db = v; save("min_db") end
 
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x2E7FB4FF)
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x3A97D4FF)
