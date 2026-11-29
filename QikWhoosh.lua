@@ -46,7 +46,19 @@ local C = {
 -- peak: 0..1 of the span; hold: 0..0.5 of the span; attack/release: -1..1 curve
 -- tension; min_db: volume floor; pan0/pan1: pan at the start/end of the span,
 -- -1..1 in REAPER's pan-envelope domain (+ = left/up, - = right/down, 0 = center)
-local D = { peak = 0.5, hold = 0, attack = 0.5, release = 0.5, min_db = -30, pan0 = 0, pan1 = 0 }
+-- peak_db: volume at the peak; pan_peak: 1 = pan passes through center across the peak/hold
+local D = { peak = 0.5, hold = 0, attack = 0.5, release = 0.5, min_db = -30, peak_db = 0, pan0 = 0, pan1 = 0, pan_peak = 0 }
+-- granulator params (JSFX slider index = position, 0-based): key, label, min, max, default, format
+local G = {
+  { "g_size",    "Grain Size",      5,   500, 80,  "%.0f ms" },
+  { "g_density", "Density",         1,   200, 40,  "%.0f /s" },
+  { "g_pos",     "Position Spread", 0,   100, 50,  "%.0f %%" },
+  { "g_pitch",   "Pitch Spread",    0,   12,  0,   "%.1f st" },
+  { "g_mix",     "Mix",             0,   100, 100, "%.0f %%" },
+  { "g_buf",     "Buffer Length",   0.1, 10,  2,   "%.1f s" },
+  { "g_gain",    "Gain",            -24, 12,  0,   "%.1f dB" },
+}
+for _, g in ipairs(G) do D[g[1]] = g[5] end
 local S = {}
 for k, v in pairs(D) do S[k] = tonumber(r.GetExtState(SECTION, "v2_" .. k)) or v end
 
@@ -62,20 +74,22 @@ local function save(k) r.SetExtState(SECTION, "v2_" .. k, tostring(S[k]), true) 
 -- Project helpers
 ---------------------------------------------------------------------
 
--- Selected folder track and its leaf (non-folder) descendants.
+-- Selected folder track, its leaf (non-folder) descendants, and its direct children
+-- (the ReaBlender band folders, or plain child tracks when there are no sub-folders).
 local function get_target()
   local tr = r.GetSelectedTrack(0, 0)
   if not tr or r.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") ~= 1 then return nil, {} end
-  local leaves, depth = {}, 1
+  local leaves, kids, depth = {}, {}, 1
   local i, n = r.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER"), r.CountTracks(0)
   while i < n and depth > 0 do
     local c = r.GetTrack(0, i)
     local d = r.GetMediaTrackInfo_Value(c, "I_FOLDERDEPTH")
     if d <= 0 then leaves[#leaves + 1] = c end
+    if depth == 1 then kids[#kids + 1] = c end
     depth = depth + d
     i = i + 1
   end
-  return tr, leaves
+  return tr, leaves, kids
 end
 
 -- Time selection, else the span of the items on the leaf tracks.
@@ -107,25 +121,43 @@ end
 local function has_granulator(tr)
   for i = 0, r.TrackFX_GetCount(tr) - 1 do
     local _, name = r.TrackFX_GetFXName(tr, i, "")
-    if name:lower():find(FX_KEY, 1, true) then return true end
+    if name:lower():find(FX_KEY, 1, true) then return i end
   end
 end
 
+local function set_params(tr, fx)
+  for i, g in ipairs(G) do r.TrackFX_SetParam(tr, fx, i - 1, S[g[1]]) end
+end
+
+local function apply_to_children()
+  local parent, _, kids = get_target()
+  if not parent then status = "Select a folder track first." return end
+  local n = 0
+  with_undo("granulator options", function()
+    for _, tr in ipairs(kids) do
+      local fx = has_granulator(tr)
+      if fx then set_params(tr, fx); n = n + 1 end
+    end
+  end)
+  status = string.format("Granulator options applied to %d of %d child tracks.", n, #kids)
+end
+
 local function add_granulators()
-  local parent, leaves = get_target()
+  local parent, _, kids = get_target()
   if not parent then status = "Select a folder track first." return end
   local added = 0
   with_undo("add granulator", function()
-    for _, tr in ipairs(leaves) do
+    for _, tr in ipairs(kids) do
       if not has_granulator(tr) then
         local fx = r.TrackFX_AddByName(tr, FX_NAME, false, -1)
         if fx < 0 then fx = r.TrackFX_AddByName(tr, "QikWhoosh.jsfx", false, -1) end
         if fx < 0 then status = "QikWhoosh.jsfx not found. Install it with ReaPack and relaunch." return end
+        set_params(tr, fx)
         added = added + 1
       end
     end
   end)
-  status = string.format("Granulator added to %d of %d child tracks.", added, #leaves)
+  status = string.format("Granulator added to %d of %d child tracks.", added, #kids)
 end
 
 ---------------------------------------------------------------------
@@ -194,15 +226,21 @@ local function apply_envelopes()
     if vol then
       -- point values are in the envelope's own scaling (fader scaling by default)
       local mode = r.GetEnvelopeScalingMode(vol)
-      local top = r.ScaleToEnvelopeMode(mode, 1.0)
-      local low = S.min_db <= -59 and 0.0 or r.ScaleToEnvelopeMode(mode, 10 ^ (S.min_db / 20))
+      local top = r.ScaleToEnvelopeMode(mode, 10 ^ (S.peak_db / 20))
+      local floor_db = math.min(S.min_db, S.peak_db - 6)
+      local low = floor_db <= -59 and 0.0 or r.ScaleToEnvelopeMode(mode, 10 ^ (floor_db / 20))
       write_env(vol, low, top, low, t0, t1)
     end
     if S.pan0 ~= 0 or S.pan1 ~= 0 or r.GetTrackEnvelopeByName(parent, "Pan") then
       local pan = get_env(parent, "Pan", 40407)
-      if pan then -- straight line from the start value to the end value
+      if pan then -- straight line start -> end, optionally through center across the peak
         r.DeleteEnvelopePointRange(pan, t0 - 0.001, t1 + 0.001)
         r.InsertEnvelopePoint(pan, t0, S.pan0, 0, 0, false, true)
+        if S.pan_peak == 1 then
+          local ps, pe = peak_bounds()
+          r.InsertEnvelopePoint(pan, t0 + (t1 - t0) * ps, 0, 0, 0, false, true)
+          if pe > ps then r.InsertEnvelopePoint(pan, t0 + (t1 - t0) * pe, 0, 0, 0, false, true) end
+        end
         r.InsertEnvelopePoint(pan, t1, S.pan1, 0, 0, false, true)
         r.Envelope_SortPoints(pan)
       end
@@ -217,7 +255,7 @@ end
 -- UI
 ---------------------------------------------------------------------
 
-local W, H = 640, 680
+local W, H = 640, 780
 local L = { gutter = 8, canvas_h = 300, info_h = 44, apply_h = 40, pad = 14, edge = 40 }
 
 local THEME_VARS, THEME_COLORS = 0, 0
@@ -362,8 +400,16 @@ local function panel_canvas()
   r.ImGui_DrawList_AddPolyline(dl, r.new_array(outline), 0x59BFFFCC, 0, 2)
 
   -- pan line through the middle, straight between its two ends
-  r.ImGui_DrawList_AddLine(dl, pan_x0, pan_y0, pan_x1, pan_y1, 0xE0A03044, 4)
-  r.ImGui_DrawList_AddLine(dl, pan_x0, pan_y0, pan_x1, pan_y1, C.Pan, 1.5)
+  local pp = { pan_x0, pan_y0 }
+  if S.pan_peak == 1 then
+    local ps, pe = peak_bounds()
+    pp[#pp + 1] = x0 + ps * w; pp[#pp + 1] = ymid
+    if pe > ps then pp[#pp + 1] = x0 + pe * w; pp[#pp + 1] = ymid end
+  end
+  pp[#pp + 1] = pan_x1; pp[#pp + 1] = pan_y1
+  local pa = r.new_array(pp)
+  r.ImGui_DrawList_AddPolyline(dl, pa, 0xE0A03044, 0, 4)
+  r.ImGui_DrawList_AddPolyline(dl, pa, C.Pan, 0, 1.5)
   r.ImGui_DrawList_AddCircleFilled(dl, pan_x0, pan_y0, 6, C.Pan)
   r.ImGui_DrawList_AddCircleFilled(dl, pan_x1, pan_y1, 6, C.Pan)
 
@@ -383,7 +429,7 @@ local function panel_canvas()
 end
 
 local function panel_header()
-  local parent, leaves = get_target()
+  local parent, leaves, kids = get_target()
   r.ImGui_AlignTextToFramePadding(ctx)
   if not parent then
     r.ImGui_TextColored(ctx, C.Warn, "Select a folder track.")
@@ -393,8 +439,29 @@ local function panel_header()
   local t0, t1 = get_span(leaves)
   r.ImGui_Text(ctx, "Target: " .. name)
   r.ImGui_SameLine(ctx)
-  r.ImGui_TextDisabled(ctx, string.format("(%d child tracks, %s)", #leaves,
+  r.ImGui_TextDisabled(ctx, string.format("(%d child tracks, %s)", #kids,
     t0 and string.format("%.2fs", t1 - t0) or "no time selection / items"))
+end
+
+local show_opts = false
+local function panel_options()
+  r.ImGui_SetNextWindowSize(ctx, 380, 340, r.ImGui_Cond_FirstUseEver())
+  local vis, o = r.ImGui_Begin(ctx, "Granulator Options##qw", true, r.ImGui_WindowFlags_NoCollapse())
+  if vis then
+    for _, g in ipairs(G) do
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      local ch, v = r.ImGui_SliderDouble(ctx, "##" .. g[1], S[g[1]], g[3], g[4], g[2] .. "   " .. g[6])
+      if r.ImGui_IsItemClicked(ctx, 1) then S[g[1]] = D[g[1]]; save(g[1]) end
+      if ch then S[g[1]] = v; save(g[1]) end
+    end
+    r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x2E7FB4FF)
+    r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x3A97D4FF)
+    if r.ImGui_Button(ctx, "Apply to Children", -1, L.apply_h) then todo = apply_to_children end
+    r.ImGui_PopStyleColor(ctx, 2)
+    r.ImGui_TextDisabled(ctx, "New granulators also start with these values.")
+    r.ImGui_End(ctx)
+  end
+  if not o then show_opts = false end
 end
 
 local function loop()
@@ -404,7 +471,10 @@ local function loop()
   local vis, open = r.ImGui_Begin(ctx, "QikWhoosh v2.0.0", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
     panel_header()
-    if r.ImGui_Button(ctx, "Add Granulator to Children", -1, 0) then todo = add_granulators end
+    local bw = (r.ImGui_GetContentRegionAvail(ctx) - 8) / 2
+    if r.ImGui_Button(ctx, "Add Granulator to Children", bw, 0) then todo = add_granulators end
+    r.ImGui_SameLine(ctx)
+    if r.ImGui_Button(ctx, "Granulator Options...", -1, 0) then show_opts = not show_opts end
 
     panel_canvas()
 
@@ -414,10 +484,18 @@ local function loop()
     r.ImGui_SetCursorPosY(ctx, y + L.info_h)
 
     r.ImGui_SeparatorText(ctx, "Volume")
-    r.ImGui_SetNextItemWidth(ctx, -1)
-    local ch, v = r.ImGui_SliderDouble(ctx, "##min_db", S.min_db, -60, -6, "Floor   %.0f dB")
-    if r.ImGui_IsItemClicked(ctx, 1) then S.min_db = D.min_db; save("min_db") end
-    if ch then S.min_db = v; save("min_db") end
+    for _, sl in ipairs({ { "peak_db", -24, 6, "Peak    %.1f dB" }, { "min_db", -60, -6, "Floor   %.0f dB" } }) do
+      r.ImGui_SetNextItemWidth(ctx, -1)
+      local ch, v = r.ImGui_SliderDouble(ctx, "##" .. sl[1], S[sl[1]], sl[2], sl[3], sl[4])
+      if r.ImGui_IsItemClicked(ctx, 1) then S[sl[1]] = D[sl[1]]; save(sl[1]) end
+      if ch then S[sl[1]] = v; save(sl[1]) end
+    end
+
+    r.ImGui_SeparatorText(ctx, "Pan")
+    local on = S.pan_peak == 1
+    if on then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x2E7FB4FF) end
+    if r.ImGui_Button(ctx, "Pass through center at the peak", -1, 0) then S.pan_peak = on and 0 or 1; save("pan_peak") end
+    if on then r.ImGui_PopStyleColor(ctx) end
 
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x2E7FB4FF)
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x3A97D4FF)
@@ -429,6 +507,7 @@ local function loop()
         and r.ImGui_IsKeyPressed(ctx, r.ImGui_Key_Escape()) then open = false end
     r.ImGui_End(ctx)
   end
+  if show_opts then panel_options() end
   pop_theme()
 
   if todo then local f = todo; todo = nil; f() end
