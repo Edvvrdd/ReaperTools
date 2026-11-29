@@ -1,6 +1,6 @@
 -- @description ReaBlender
 -- @author Ed
--- @version 1.0.0
+-- @version 2.0.0
 -- @provides [main] .
 -- [effect] SoundDesignTools/ReaBlenderFilter.jsfx
 -- @about
@@ -20,7 +20,7 @@
 --
 --   Requires ReaImGui. Visualizer picker needs REAPER 7+.
 -- @changelog
---   v1.0.0
+--   v2.0.0
 --   - Multiband rig manager: bands + sample buckets on the selected track,
 --     linked crossover frequency/overlap, filter response plot, per-band
 --     level, bucket counters, visualizer picker, tear down on close.
@@ -776,7 +776,7 @@ local function loop()
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
   r.ImGui_SetNextWindowSizeConstraints(ctx, 520, 420, 4000, 4000)
-  local vis, o = r.ImGui_Begin(ctx, "ReaBlender v1.0.0", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, o = r.ImGui_Begin(ctx, "ReaBlender v2.0.0", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
     panel_header()
     panel_crossovers()

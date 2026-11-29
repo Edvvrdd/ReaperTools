@@ -6,8 +6,8 @@
         <description>Multiband rig manager. Select a track and run: it becomes the rig parent with 2-6 band folders (each with a LP/BP/HP filter) and sample-bucket tracks. Linked crossover frequency and overlap, filter response plot, per-band level/gain/mute/solo, bucket counters, and a picker for your own visualizer plugin. Requires ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
-      <version name="1.0.0" author="Ed" time="2026-11-29T00:00:00Z">
-        <changelog><![CDATA[Multiband rig manager: bands + sample buckets on the selected track, linked crossover frequency/overlap, filter response plot, per-band level, bucket counters, visualizer picker, tear down on close.]]></changelog>
+      <version name="2.0.0" author="Ed" time="2026-11-29T15:00:00Z">
+        <changelog><![CDATA[Replaces the old suite (1.0.x, whoosh built in). Multiband rig manager: bands + sample buckets on the selected track, linked crossover frequency/overlap, filter response plot, per-band level, bucket counters, visualizer picker, tear down on close.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaBlender.lua</source>
       </version>
     </reapack>
