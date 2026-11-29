@@ -1,0 +1,94 @@
+desc:ReaBlender Filter (LP / BP / HP, 24 dB/oct)
+//tags: filter multiband crossover sound design reablender
+//author: ReaperTools
+
+slider1:1<0,2,1{Low-pass,Band-pass,High-pass}>Type
+slider2:100<20,20000,1>Low Edge (Hz)
+slider3:0.7071<0.2,2,0.001>Low Edge Q
+slider4:2000<20,20000,1>High Edge (Hz)
+slider5:0.7071<0.2,2,0.001>High Edge Q
+slider6:0<-24,24,0.1>Gain (dB)
+
+in_pin:Left Input
+in_pin:Right Input
+out_pin:Left Output
+out_pin:Right Output
+
+// One filter per ReaBlender band track. ReaBlender.lua drives it by FIXED
+// parameter index (TrackFX_SetParam is 0-based): 0 Type, 1 Low Edge Hz,
+// 2 Low Edge Q, 3 High Edge Hz, 4 High Edge Q, 5 Gain dB. Do not reorder.
+//
+//   Low-pass  : LP4 @ High Edge                  (lowest band)
+//   Band-pass : HP4 @ Low Edge -> LP4 @ High Edge (middle bands)
+//   High-pass : HP4 @ Low Edge                   (highest band)
+//
+// LP4/HP4 = two cascaded 2nd-order sections. Q = 0.7071 gives Butterworth
+// sections (Linkwitz-Riley 4th order): neighbouring bands sharing a
+// frequency sum flat. Lower Q = gentler knee = more overlap between bands;
+// higher Q = tighter knee with a resonant bump. Overlap is intentional.
+//
+// ponytail: coefficients jump on slider move (can zipper); add smoothing
+// only if it audibly matters in the rig.
+
+@init
+
+function bq_run(c, s, x) local(y) (
+  // transposed direct-form II biquad
+  // c = [b0 b1 b2 a1 a2] (a0-normalized), s = [x1 x2 y1 y2]
+  y = c[0]*x + c[1]*s[0] + c[2]*s[1] - c[3]*s[2] - c[4]*s[3];
+  s[1] = s[0]; s[0] = x;
+  s[3] = s[2]; s[2] = y;
+  y;
+);
+
+function bq2(c, s, x) (
+  // two cascaded biquad stages = 4th order
+  x = bq_run(c, s, x);
+  bq_run(c, s + 4, x);
+);
+
+function mk(c, f, q, is_lp) local(w0, cw, sw, al, a0) (
+  // one 2nd-order section into c[]
+  f = min(max(f, 20), srate * 0.45);
+  w0 = 2*$pi*f/srate; cw = cos(w0); sw = sin(w0);
+  al = sw/(2*q); a0 = 1 + al;
+  is_lp ? (
+    c[0] = (1-cw)*0.5/a0; c[1] = (1-cw)/a0; c[2] = c[0];
+  ) : (
+    c[0] = (1+cw)*0.5/a0; c[1] = -(1+cw)/a0; c[2] = c[0];
+  );
+  c[3] = -2*cw/a0; c[4] = (1-al)/a0;
+);
+
+function coeffs() local(lo, hi) (
+  lo = slider2;
+  hi = max(slider4, lo); // keep the band-pass edges ordered
+  use_hp = slider1 >= 1;
+  use_lp = slider1 <= 1;
+  use_hp ? mk(c1, lo, slider3, 0);
+  use_lp ? mk(c2, hi, slider5, 1);
+  gain = 10^(slider6/20);
+);
+
+c1  = 0;  // HP stage coefficients [b0 b1 b2 a1 a2]
+c2  = 8;  // LP stage coefficients
+st1 = 16; // HP stage state: ch*8 + section*4 -> [x1 x2 y1 y2], 16 words
+st2 = 48; // LP stage state
+coeffs(); // re-run here: @slider does not fire on sample-rate changes
+g = gain;
+
+@slider
+coeffs();
+
+@sample
+use_hp ? (
+  spl0 = bq2(c1, st1, spl0);
+  spl1 = bq2(c1, st1 + 8, spl1);
+);
+use_lp ? (
+  spl0 = bq2(c2, st2, spl0);
+  spl1 = bq2(c2, st2 + 8, spl1);
+);
+g += (gain - g) * 0.002; // click-free gain moves
+spl0 *= g;
+spl1 *= g;

@@ -1,6 +1,6 @@
 -- @description FX Randomizer & Modulator (ReaRandomMod)
 -- @author Ed
--- @version 1.0.0
+-- @version 1.0.1
 -- @provides [main] .
 -- @about
 --   # FX Randomizer & Modulator
@@ -21,6 +21,8 @@
 --
 --   Requires REAPER 7.0+ and ReaImGui 0.9+ (install via ReaPack).
 -- @changelog
+--   v1.0.1
+--   - Unified ReaperTools palette: cool two-tone surfaces, cyan accent, square corners
 --   v1.0.0
 --   - Initial release
 
@@ -271,8 +273,71 @@ local ctx = ImGui.CreateContext("ReaRandomMod")
 local clipper = ImGui.CreateListClipper(ctx)
 ImGui.Attach(ctx, clipper)
 
+-- Shared ReaperTools palette (RGBA format: 0xRRGGBBAA), matching CurveGenerator's
+-- gfx tones: window #1C1C21, cyan accent #59BFFF, surfaces separated by lightness,
+-- square corners. (Col_*/StyleVar_* are pre-resolved numbers in the imgui binding.)
+local theme = {
+  WindowBg        = 0x1C1C21FF,
+  ChildBg         = 0x292930FF,
+  PopupBg         = 0x2A2A32FF,
+  Border          = 0x00000000,
+  Separator       = 0x3A3A44FF,
+  Text            = 0xB3B3BFFF,
+  TextDisabled    = 0x6E6E7AFF,
+  Button          = 0x3D4757FF,
+  ButtonHovered   = 0x4A5566FF,
+  ButtonActive    = 0x2E7FB4FF,
+  SliderGrab      = 0x59BFFFFF,
+  CheckMark       = 0x59BFFFFF,
+  Header          = 0x2F2F38FF,
+  HeaderHovered   = 0x3D4757FF,
+  FrameBg         = 0x17171BFF,
+  FrameBgHovered  = 0x1F1F25FF,
+  AccentDeep      = 0x2E7FB4FF, -- accent fill under light text
+  AccentDeepHover = 0x3A97D4FF,
+  WindowRounding  = 0,
+  FrameRounding   = 0,
+  GrabRounding    = 0,
+  ItemSpacingX    = 8,
+  ItemSpacingY    = 7,
+  FramePaddingX   = 8,
+  FramePaddingY   = 5,
+  WindowPaddingX  = 14,
+  WindowPaddingY  = 12,
+}
+
+local function push_theme()
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_WindowPadding, theme.WindowPaddingX, theme.WindowPaddingY)
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_FramePadding,  theme.FramePaddingX,  theme.FramePaddingY)
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_ItemSpacing,   theme.ItemSpacingX,   theme.ItemSpacingY)
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_WindowRounding, theme.WindowRounding)
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_FrameRounding,  theme.FrameRounding)
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_GrabRounding,   theme.GrabRounding)
+  ImGui.PushStyleColor(ctx, ImGui.Col_WindowBg,       theme.WindowBg)
+  ImGui.PushStyleColor(ctx, ImGui.Col_ChildBg,        theme.ChildBg)
+  ImGui.PushStyleColor(ctx, ImGui.Col_PopupBg,        theme.PopupBg)
+  ImGui.PushStyleColor(ctx, ImGui.Col_Border,         theme.Border)
+  ImGui.PushStyleColor(ctx, ImGui.Col_Separator,      theme.Separator)
+  ImGui.PushStyleColor(ctx, ImGui.Col_Text,           theme.Text)
+  ImGui.PushStyleColor(ctx, ImGui.Col_TextDisabled,   theme.TextDisabled)
+  ImGui.PushStyleColor(ctx, ImGui.Col_Button,         theme.Button)
+  ImGui.PushStyleColor(ctx, ImGui.Col_ButtonHovered,  theme.ButtonHovered)
+  ImGui.PushStyleColor(ctx, ImGui.Col_ButtonActive,   theme.ButtonActive)
+  ImGui.PushStyleColor(ctx, ImGui.Col_SliderGrab,     theme.SliderGrab)
+  ImGui.PushStyleColor(ctx, ImGui.Col_CheckMark,      theme.CheckMark)
+  ImGui.PushStyleColor(ctx, ImGui.Col_Header,         theme.Header)
+  ImGui.PushStyleColor(ctx, ImGui.Col_HeaderHovered,  theme.HeaderHovered)
+  ImGui.PushStyleColor(ctx, ImGui.Col_FrameBg,        theme.FrameBg)
+  ImGui.PushStyleColor(ctx, ImGui.Col_FrameBgHovered, theme.FrameBgHovered)
+end
+
+local function pop_theme()
+  ImGui.PopStyleVar(ctx, 6)
+  ImGui.PopStyleColor(ctx, 16)
+end
+
 local filter = ""
-local COL_ROLL, COL_ROLL_HOV = 0x2D6D8CFF, 0x33A07CFF
+local COL_ROLL, COL_ROLL_HOV = theme.AccentDeep, theme.AccentDeepHover
 local COL_LFO = 0x40E080FF
 
 local function tooltip(text)
@@ -403,6 +468,8 @@ local function loop()
   refresh_target()
 
   ImGui.SetNextWindowSize(ctx, 560, 640, ImGui.Cond_FirstUseEver)
+  -- Push theme BEFORE Begin so Col_WindowBg applies to the window itself
+  push_theme()
   local visible, open = ImGui.Begin(ctx, "FX Randomizer & Modulator", true)
   if visible then
     if T.guid then
@@ -436,6 +503,7 @@ local function loop()
     ImGui.TextDisabled(ctx, status)
     ImGui.End(ctx)
   end
+  pop_theme()
 
   if open then r.defer(loop) end
 end

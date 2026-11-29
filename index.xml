@@ -1,54 +1,52 @@
 <?xml version="1.0" encoding="utf-8"?>
 <index version="1" name="Edvvrdd Reaper tools for Game audio">
   <category name="Game Audio">
-    <reapack name="ReaBlender.lua" type="script" desc="ReaBlender — multiband LR4 rig + granular whoosh suite">
+    <reapack name="ReaBlender.lua" type="script" desc="ReaBlender — multiband rig manager">
       <metadata>
-        <description>Unified Sound/Dev/Ed sound design suite: one-button multiband rig (Sub/Low-Mid/High-Mid/Air buckets split by phase-coherent Linkwitz-Riley 4th-order filters) + granular whoosh engine with Auto-Whoosh and Live performance modes, interactive envelope curve editor, per-bucket ingredient management and stem rendering.</description>
+        <description>Multiband rig manager. Select a track and run: it becomes the rig parent with 2-6 band folders (each with a LP/BP/HP filter) and sample-bucket tracks. Linked crossover frequency and overlap, filter response plot, per-band level/gain/mute/solo, bucket counters, and a picker for your own visualizer plugin. Requires ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
-      <version name="1.0.1" author="Ed" time="2026-11-16T20:00:00Z">
-        <changelog><![CDATA[Fix ReaImGui crash on launch (DrawList_AddCircle thickness passed as num_segments). Fix Live mode crash, MIDI detection, item-move skipping, stem render bounds/source/output dir, Clear Grains folder structure, colors (RGBA), docked window closing.]]></changelog>
+      <version name="1.0.0" author="Ed" time="2026-11-29T00:00:00Z">
+        <changelog><![CDATA[Multiband rig manager: bands + sample buckets on the selected track, linked crossover frequency/overlap, filter response plot, per-band level, bucket counters, visualizer picker, tear down on close.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaBlender.lua</source>
       </version>
     </reapack>
-    <reapack name="ReaBlender_Filter.jsfx" type="effect" desc="ReaBlender Filter Band — LR4 24 dB/oct 4-way splitter (LP/BP/HP)">
+    <reapack name="ReaBlenderFilter.jsfx" type="effect" desc="ReaBlender Filter — LP / BP / HP 24 dB/oct band filter">
       <metadata>
-        <description>Per-bucket Linkwitz-Riley 4th-order (24 dB/oct) band filter with four modes (Sub LP, Low-Mid BP, High-Mid BP, Air HP) across three crossovers. Broadcasts band RMS levels over shared gmem for the ReaBlender Visualizer. Installs to Effects/SoundDesignTools/.</description>
+        <description>Single-band filter driven by ReaBlender: low-pass, band-pass or high-pass (24 dB/oct, two cascaded sections per edge) with low/high edge frequency, edge Q and gain. Installs to Effects/SoundDesignTools/.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
-      <version name="1.0.0" author="Ed" time="2026-11-16T00:00:00Z">
+      <version name="1.0.0" author="Ed" time="2026-11-29T00:00:00Z">
         <changelog><![CDATA[Initial release]]></changelog>
-        <source main="main" file="SoundDesignTools/ReaBlender_Filter.jsfx">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaBlender_Filter.jsfx</source>
+        <source main="main" file="SoundDesignTools/ReaBlenderFilter.jsfx">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaBlenderFilter.jsfx</source>
       </version>
     </reapack>
-    <reapack name="ReaBlender_Brain.jsfx" type="effect" desc="ReaBlender Brain — live whoosh envelope + doppler engine">
+    <reapack name="QikWhoosh.lua" type="script" desc="QikWhoosh — whoosh volume/pan envelopes">
       <metadata>
-        <description>Master whoosh envelope and doppler pan engine for the [ReaBlender] parent track. Lua writes the envelope shape and playhead as native parameters; the Brain renders them sample-accurately and broadcasts playhead/gain/pan over shared gmem.</description>
+        <description>Whoosh envelope tool: select a folder track, shape a Volume + Pan curve in a small window, and write it as native track envelopes over the time selection or the child items. Adds the QikWhoosh Granulator JSFX to every child track. Requires ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
-      <version name="1.0.0" author="Ed" time="2026-11-16T00:00:00Z">
-        <changelog><![CDATA[Initial release]]></changelog>
-        <source main="main" file="SoundDesignTools/ReaBlender_Brain.jsfx">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaBlender_Brain.jsfx</source>
+      <version name="2.0.0" author="Ed" time="2026-11-29T00:00:00Z">
+        <changelog><![CDATA[Rewritten: item-scattering engine removed. A small granulator JSFX does the granular work in real time; the script only writes Volume and Pan envelopes on the folder track and adds the granulator to its child tracks.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
       </version>
-    </reapack>
-    <reapack name="ReaBlender_Visualizer.jsfx" type="effect" desc="ReaBlender Visualizer — band meters + scope + playhead">
-      <metadata>
-        <description>Passthrough JSFX for the [ReaBlender] parent: scrolling output scope, violet/navy/amber/cyan band level meters fed by ReaBlender_Filter over shared gmem, plus the Brain's live playhead cursor and envelope gain dot.</description>
-        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
-      </metadata>
-      <version name="1.0.1" author="Ed" time="2026-11-16T20:00:00Z">
-        <changelog><![CDATA[Fix scope buffer and band-meter decay sharing the same memory.]]></changelog>
-        <source main="main" file="SoundDesignTools/ReaBlender_Visualizer.jsfx">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaBlender_Visualizer.jsfx</source>
+      <version name="1.0.2" author="Ed" time="2026-11-21T13:18:31Z">
+        <changelog><![CDATA[Unified ReaperTools palette: cool two-tone surfaces, cyan accent, square corners.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
       </version>
-    </reapack>
-    <reapack name="QikWhoosh.lua" type="script" desc="Granular whoosh generator for REAPER">
-      <metadata>
-        <description>Granular whoosh generator for REAPER</description>
-        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
-      </metadata>
       <version name="1.0.1" author="Ed" time="2026-11-16T20:00:00Z">
         <changelog><![CDATA[Folder scan no longer rewrites track folder depth; last child is scanned. Fix stale-track check, docked window closing, peak ring rotation, colors (RGBA), mono preview (take downmix), re-preview track selection, Sequential item pick.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
+      </version>
+    </reapack>
+    <reapack name="QikWhoosh.jsfx" type="effect" desc="QikWhoosh Granulator — light granular processor">
+      <metadata>
+        <description>Light real-time granulator for QikWhoosh: grain size, density, position spread, pitch spread, mix, buffer length and gain. Installs to Effects/SoundDesignTools/.</description>
+        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
+      </metadata>
+      <version name="1.0.0" author="Ed" time="2026-11-29T00:00:00Z">
+        <changelog><![CDATA[Initial release]]></changelog>
+        <source main="main" file="SoundDesignTools/QikWhoosh.jsfx">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.jsfx</source>
       </version>
     </reapack>
     <reapack name="ReaRandomMod.lua" type="script" desc="FX Randomizer &amp; Modulator — one-click FX parameter randomizer with native LFOs">
@@ -56,53 +54,35 @@
         <description>Randomizes the parameters of the focused or last-touched track FX in one click, with guardrails (bypass/wet/gain protection, avoid-extremes margin), per-parameter locks for re-rolling, and optional native REAPER parameter-modulation LFOs wired onto the rolled parameters. Every roll is one undo point. Requires REAPER 7+ and ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="1.0.1" author="Ed" time="2026-11-21T13:18:31Z">
+        <changelog><![CDATA[Unified ReaperTools palette: cool two-tone surfaces, cyan accent, square corners.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaRandomMod.lua</source>
+      </version>
       <version name="1.0.0" author="Ed" time="2026-11-16T00:00:00Z">
         <changelog><![CDATA[Initial release]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaRandomMod.lua</source>
       </version>
     </reapack>
-    <reapack name="CurveGenerator.lua" type="script" desc="Haptic curve generator — exports audio as Unreal/Unity/Godot curves">
+    <reapack name="ReaHaptics.lua" type="script" desc="ReaHaptics — haptic curve generator (Unreal/Unity/Godot)">
       <metadata>
         <description>Turns a REAPER audio item into a haptic feedback curve and exports it for Unreal (CSV), Unity (AnimationCurve JSON) or Godot 4 (.tres)</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="1.0.4" author="Ed" time="2026-11-28T23:50:00Z">
+        <changelog><![CDATA[UI rework: single palette, arithmetic layout, top control row, one full-width Export button under the plot, fixed two-line status footer.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaHaptics.lua</source>
+      </version>
+      <version name="1.0.3" author="Ed" time="2026-11-28T23:25:00Z">
+        <changelog><![CDATA[Renamed from CurveGenerator to ReaHaptics; added Nudge button and Windows XInput Preview Pad playback.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaHaptics.lua</source>
+      </version>
       <version name="1.0.2" author="Ed" time="2026-11-21T13:18:31Z">
         <changelog><![CDATA[Box-select multiple points and move or delete them together.]]></changelog>
-        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/CurveGenerator.lua</source>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaHaptics.lua</source>
       </version>
       <version name="1.0.1" author="Ed" time="2026-11-16T20:00:00Z">
         <changelog><![CDATA[Godot 4 .tres export now uses the real Curve format. Cancel in save dialog no longer re-prompts.]]></changelog>
-        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/CurveGenerator.lua</source>
-      </version>
-    </reapack>
-    <reapack name="Create_Or_Sync_Multiband_Rig.lua" type="script" desc="[legacy] Multiband splitting rig — LR4 band-split folder (Multipass-style)">
-      <metadata>
-        <description>Superseded by ReaBlender. Turns the selected track into a multiband host folder: items are cloned into color-coded [LOW]/[MID]/[HIGH] bucket children split by phase-coherent Linkwitz-Riley 4th-order (24 dB/oct) JSFX filters, summing flat into the parent (which keeps your FX chain plus an output visualizer). Re-run on the rig to open a control window with live crossover sliders. Values persist on the parent track.</description>
-        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
-      </metadata>
-      <version name="1.2.2" author="Ed" time="2026-11-16T20:00:00Z">
-        <changelog><![CDATA[Fix MIDI detection (GetMediaSourceType returns a string) and docked window closing.]]></changelog>
-        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/Create_Or_Sync_Multiband_Rig.lua</source>
-      </version>
-    </reapack>
-    <reapack name="MB_Filter_Band.jsfx" type="effect" desc="MB Filter Band — LR4 24 dB/oct band-split filter (LP/BP/HP)">
-      <metadata>
-        <description>Per-track Linkwitz-Riley 4th-order (24 dB/oct) band filter for multiband splitting: Low (LP), Mid (BP) or High (HP) mode with two crossover sliders. Installs to Effects/SoundDesignTools/ for the Create_Or_Sync_Multiband_Rig.lua script.</description>
-        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
-      </metadata>
-      <version name="1.1.1" author="Ed" time="2026-11-16T20:00:00Z">
-        <changelog><![CDATA[Republish so ReaPack refreshes installed copies.]]></changelog>
-        <source main="main" file="SoundDesignTools/MB_Filter_Band.jsfx">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/MB_Filter_Band.jsfx</source>
-      </version>
-    </reapack>
-    <reapack name="MB_Visualizer.jsfx" type="effect" desc="MB Rig Visualizer — output scope + per-band meters">
-      <metadata>
-        <description>Passthrough JSFX for the [MB Rig] parent folder: scrolling peak scope of the summed band output plus navy/amber/cyan level meters fed by the MB_Filter_Band instances via shared gmem.</description>
-        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
-      </metadata>
-      <version name="1.0.1" author="Ed" time="2026-11-16T20:00:00Z">
-        <changelog><![CDATA[Fix scope buffer and band-meter decay sharing the same memory.]]></changelog>
-        <source main="main" file="SoundDesignTools/MB_Visualizer.jsfx">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/MB_Visualizer.jsfx</source>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaHaptics.lua</source>
       </version>
     </reapack>
   </category>

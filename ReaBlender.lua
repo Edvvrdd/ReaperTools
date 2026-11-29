@@ -1,398 +1,63 @@
 -- @description ReaBlender
 -- @author Ed
--- @version 1.0.1
+-- @version 1.0.0
 -- @provides [main] .
--- [effect] SoundDesignTools/ReaBlender_Filter.jsfx
--- [effect] SoundDesignTools/ReaBlender_Brain.jsfx
--- [effect] SoundDesignTools/ReaBlender_Visualizer.jsfx
+-- [effect] SoundDesignTools/ReaBlenderFilter.jsfx
 -- @about
---   # ReaBlender — Sound/Dev/Ed sound design suite
+--   # ReaBlender — Multiband Rig Manager
 --
---   One-button multiband rig + granular whoosh generator, unified in one UI:
+--   Select a track and run the script: it becomes the rig parent, with one
+--   filter band folder per band and three empty sample-bucket tracks inside
+--   each band. Each band folder carries a ReaBlender Filter (LP / BP / HP),
+--   so it filters the sum of its buckets.
 --
---   Run on ONE selected plain track: it becomes a "[ReaBlender] <name>" folder
---   with 4 bucket children ([Sub], [Low-Mid], [High-Mid], [Air]), each filtered
---   by a phase-coherent Linkwitz-Riley 4th-order (24 dB/oct) JSFX and holding a
---   [Grains] sub-track (sub-tracks you add inside a bucket inherit its routing).
---   The parent keeps your FX chain plus ReaBlender_Brain (live whoosh envelope +
---   doppler) and ReaBlender_Visualizer (scope + band meters).
+--   - Folder tree: add / delete / rename / reorder bands, bucket counter
+--     (+ / -), mute, solo, select. Live level bar per band.
+--   - Crossovers: frequency + overlap per crossover; one edit
+--     updates both neighbouring bands. Up to 6 bands.
+--   - Visualizer: pick any installed FX; it is added as the last FX on the
+--     parent track so you can see the result of the whole rig.
 --
---   Two playback modes:
---     Auto-Whoosh  — time selection + Generate: grains scattered from each
---                    bucket's ingredients onto its [Grains] track, envelope and
---                    doppler baked per grain.
---     Live         — looping transport + virtual playhead slider drive the
---                    Brain's master envelope/doppler in real time.
---
---   Crossover sliders locate band filters by walking the rig folder and
---   matching both the FX filename and description name (no GUID storage), and
---   send NATIVE values (Hz) — see find_fx()/apply_crossovers().
---
---   Requires: ReaImGui (install via ReaPack).
+--   Requires ReaImGui. Visualizer picker needs REAPER 7+.
 -- @changelog
 --   v1.0.0
---   - Unified the multiband rig (Create_Or_Sync_Multiband_Rig) and the granular
---     whoosh engine (QikWhoosh) under the ReaBlender suite UI
---   - Robust band-FX identification: exact filename + description matching with
---     ValidatePtr2 guards; TrackFX_SetParam always gets native values
---   - 4-way LR4 split (Sub/Low-Mid/High-Mid/Air), 3 crossovers, live-apply
---   - ReaBlender_Brain.jsfx: master whoosh envelope + doppler over gmem
---   - Auto-Whoosh and Live performance modes; preset + ExtState persistence
+--   - Multiband rig manager: bands + sample buckets on the selected track,
+--     linked crossover frequency/overlap, filter response plot, per-band
+--     level, bucket counters, visualizer picker, tear down on close.
+--   - Whoosh generation lives in QikWhoosh; this release replaces the old suite.
 
 local r = reaper
 
 if not r.ImGui_CreateContext then
-  r.ShowMessageBox("This script requires ReaImGui (install via ReaPack).", "ReaImGui not found", 0)
+  r.ShowMessageBox("ReaBlender requires the ReaImGui extension.", "ReaImGui not found", 0)
   return
 end
 
 ---------------------------------------------------------------------
--- Config
+-- Constants
 ---------------------------------------------------------------------
 
-local JSFX_DIR    = "/Effects/SoundDesignTools"
-local FILTER_FILE = "ReaBlender_Filter.jsfx"
-local BRAIN_FILE  = "ReaBlender_Brain.jsfx"
-local VISUAL_FILE = "ReaBlender_Visualizer.jsfx"
+local MAX_BANDS, MIN_BANDS, DEF_BUCKETS = 6, 2, 3
+local DEF_NAMES = { "Sub", "Low-Mid", "High-Mid", "Air" }
+local DEF_XF    = { 150, 2000, 8000 }
 
--- P_EXT keys stored on tracks
-local EXT_PARENT = "P_EXT:RB_PARENT"   -- "1" on the rig parent
-local EXT_BUCKET = "P_EXT:RB_BUCKET"   -- band mode 0..3 on bucket tracks
-local EXT_GRAINS = "P_EXT:RB_GRAINS"   -- "1" on per-bucket grains tracks
-local EXT_F1     = "P_EXT:RB_F1"       -- crossovers persist on the parent
-local EXT_F2     = "P_EXT:RB_F2"
-local EXT_F3     = "P_EXT:RB_F3"
+local SECTION    = "ReaBlender"
+local EXT_PARENT = "P_EXT:RB_PARENT" -- "1" on the rig parent
+local EXT_OUTER  = "P_EXT:RB_OUTER"  -- folder depth the parent had before the rig
+local EXT_XF     = "P_EXT:RB_XF"     -- crossover frequencies, csv (Hz)
+local EXT_XW     = "P_EXT:RB_XW"     -- crossover widths, csv (0..1)
+local EXT_VIS    = "P_EXT:RB_VIS"    -- GUID of the visualizer FX on the parent
 
--- ReaBlender_Filter.jsfx slider ranges (must match the JSFX)
-local F_MIN = { 20, 100, 1000 }
-local F_MAX = { 500, 5000, 20000 }
+-- ReaBlenderFilter.jsfx parameter indices (0-based, fixed; see AGENTS.md)
+local P_TYPE, P_LOW_HZ, P_LOW_Q, P_HIGH_HZ, P_HIGH_Q, P_GAIN = 0, 1, 2, 3, 4, 5
 
--- ReaBlender_Brain.jsfx parameter indices (must match its sliders)
-local BRAIN_IDX = {
-  playhead = 0, peak_pos = 1, hold = 2, rise = 3, fall = 4,
-  peak_db = 5, floor_db = 6, doppler = 7, amount = 8,
+-- ReaperTools palette, 0xRRGGBBAA
+local C = {
+  WindowBg = 0x1C1C21FF, ChildBg = 0x292930FF, FrameBg = 0x17171BFF,
+  Button = 0x3D4757FF, ButtonHovered = 0x4A5566FF, ButtonActive = 0x2E7FB4FF,
+  Accent = 0x59BFFFFF, Text = 0xB3B3BFFF, TextDim = 0x6E6E7AFF,
+  Warn = 0xE0A030FF, Clip = 0xE05050FF,
 }
-
-local BANDS = {
-  { name = "[Sub]",      mode = 0, u1 = true,  u2 = false, u3 = false,
-    rgb = { 110, 90, 230 },  ui = 0x8C74F0FF }, -- violet
-  { name = "[Low-Mid]",  mode = 1, u1 = true,  u2 = true,  u3 = false,
-    rgb = { 45, 92, 200 },   ui = 0x2D5CC8FF }, -- navy
-  { name = "[High-Mid]", mode = 2, u1 = false, u2 = true,  u3 = true,
-    rgb = { 230, 160, 40 },  ui = 0xE6A028FF }, -- amber
-  { name = "[Air]",      mode = 3, u1 = false, u2 = false, u3 = true,
-    rgb = { 64, 217, 242 },  ui = 0x40D9F2FF }, -- cyan
-}
-
--- which crossovers each band mode needs (matched in apply_crossovers)
-
-local PLAYBACK_MODES = { "Forward", "Reverse", "Ping-Pong", "Random" }
-
----------------------------------------------------------------------
--- Self-deploying JSFX (keep in sync with the standalone .jsfx files)
----------------------------------------------------------------------
-
-local FILTER_SOURCE = [==[
-desc:ReaBlender Filter Band (LR4 24 dB/oct 4-way splitter)
-//tags: filter multiband crossover sound design band-split reablender
-//author: ReaperTools
-
-slider1:0<0,3,1{Sub (LP),Low-Mid (BP),High-Mid (BP),Air (HP)}>Band Mode
-slider2:150<20,500,1>Sub/Low-Mid Crossover (Hz)
-slider3:2000<100,5000,1>Low-Mid/High-Mid Crossover (Hz)
-slider4:8000<1000,20000,1>High-Mid/Air Crossover (Hz)
-
-in_pin:Left Input
-in_pin:Right Input
-out_pin:Left Output
-out_pin:Right Output
-
-// ReaBlender bucket filter. One instance per bucket track. Four modes
-// (slider1) build a flat-summing 4-way Linkwitz-Riley split:
-//
-//   Sub      : LP4  @ f1
-//   Low-Mid  : HP4  @ f1  -> LP4 @ f2
-//   High-Mid : HP4  @ f2  -> LP4 @ f3
-//   Air      : HP4  @ f3
-//
-// LR4 = two cascaded 2nd-order Butterworth sections (Q = 0.70710678).
-// Adjacent bands sharing a cutoff are magnitude-complementary and
-// phase-coherent there (-6 dB each, 0 deg relative phase) and sum flat.
-//
-// gmem layout (shared with ReaBlender_Brain.jsfx / ReaBlender_Visualizer.jsfx):
-//   gmem[8192 + mode] : this band's RMS level, updated every 1024 samples
-//   gmem[8200..8202]  : Brain playhead / gain / pan (Brain writes)
-//
-// ponytail: coefficients jump on slider move (can zipper); add smoothing
-// only if it audibly matters in the rig.
-
-function bq_run(c, s, x) local(y) (
-  // transposed direct-form II biquad
-  // c = [b0 b1 b2 a1 a2] (a0-normalized), s = [x1 x2 y1 y2]
-  y = c[0]*x + c[1]*s[0] + c[2]*s[1] - c[3]*s[2] - c[4]*s[3];
-  s[1] = s[0]; s[0] = x;
-  s[3] = s[2]; s[2] = y;
-  y;
-);
-
-function bq2(c, s, x) (
-  // two cascaded biquad stages = 4th order
-  x = bq_run(c, s, x);
-  bq_run(c, s + 4, x);
-);
-
-function mk(c, f, is_lp) local(w0, cw, sw, al, a0) (
-  // one 2nd-order Butterworth section (Q = 0.70710678) into c[]
-  w0 = 2*$pi*f/srate; cw = cos(w0); sw = sin(w0);
-  al = sw*0.70710678; a0 = 1 + al;
-  is_lp ? (
-    c[0] = (1-cw)*0.5/a0; c[1] = (1-cw)/a0; c[2] = c[0];
-  ) : (
-    c[0] = (1+cw)*0.5/a0; c[1] = -(1+cw)/a0; c[2] = c[0];
-  );
-  c[3] = -2*cw/a0; c[4] = (1-al)/a0;
-);
-
-function coeffs() local(f1, f2, f3) (
-  // keep crossovers ordered no matter how the sliders were dragged
-  f1 = slider2;
-  f2 = max(slider3, f1);
-  f3 = max(slider4, f2);
-  slider1 == 0 ? mk(c1, f1, 1)
-  : slider1 == 1 ? ( mk(c1, f1, 0); mk(c2, f2, 1); )
-  : slider1 == 2 ? ( mk(c1, f2, 0); mk(c2, f3, 1); )
-  : mk(c1, f3, 0);
-);
-
-@init
-c1  = 0;  // stage coefficients [b0 b1 b2 a1 a2]
-c2  = 8;
-st1 = 16; // stage state: [ch*8 + section*4] -> [x1 x2 y1 y2], 16 words per filter
-st2 = 48;
-gsum = 0; gcnt = 0;
-coeffs(); // re-run here: @slider does not fire on sample-rate changes
-
-@slider
-coeffs();
-
-@sample
-slider1 == 0 ? ( // Sub: LP4 @ f1
-  spl0 = bq2(c1, st1, spl0);
-  spl1 = bq2(c1, st1 + 8, spl1);
-) : slider1 == 1 ? ( // Low-Mid: HP4 @ f1 -> LP4 @ f2
-  spl0 = bq2(c1, st1, spl0);
-  spl1 = bq2(c1, st1 + 8, spl1);
-  spl0 = bq2(c2, st2, spl0);
-  spl1 = bq2(c2, st2 + 8, spl1);
-) : slider1 == 2 ? ( // High-Mid: HP4 @ f2 -> LP4 @ f3
-  spl0 = bq2(c1, st1, spl0);
-  spl1 = bq2(c1, st1 + 8, spl1);
-  spl0 = bq2(c2, st2, spl0);
-  spl1 = bq2(c2, st2 + 8, spl1);
-) : ( // Air: HP4 @ f3
-  spl0 = bq2(c1, st1, spl0);
-  spl1 = bq2(c1, st1 + 8, spl1);
-);
-
-// band energy meter -> gmem[8192 + mode], read by ReaBlender_Visualizer.jsfx
-// ponytail: fixed gmem block 8192..8202; move if it ever collides
-gsum += spl0*spl0 + spl1*spl1;
-gcnt += 1;
-gcnt >= 1024 ? (
-  gmem[8192 + slider1] = sqrt(gsum * 0.00048828125); // rms over both ch, 1024 samples
-  gsum = 0; gcnt = 0;
-);
-]==]
-
-local BRAIN_SOURCE = [==[
-desc:ReaBlender Brain (whoosh envelope + doppler engine)
-//tags: envelope doppler automation whoosh sound design reablender
-//author: ReaperTools
-
-slider1:0<0,1,0.001>Playhead (0-1)
-slider2:0.5<0,1,0.001>Peak Position
-slider3:0.08<0,0.5,0.001>Hold
-slider4:0.5<-1,1,0.01>Rise Tension
-slider5:0.5<-1,1,0.01>Fall Tension
-slider6:0<-24,0,0.1>Peak Level (dB)
-slider7:-60<-90,-12,0.1>Floor Level (dB)
-slider8:0.7<0,1,0.01>Doppler Depth
-slider9:1<0,1,0.01>Envelope Amount (0 = transparent)
-
-in_pin:Left Input
-in_pin:Right Input
-out_pin:Left Output
-out_pin:Right Output
-
-// ReaBlender live-performance engine. One instance on the [ReaBlender] parent,
-// FIRST in the FX chain (processes the summed bands). Audio passes through the
-// master whoosh envelope + doppler pan computed from the playhead slider:
-//
-//   gain(t) = dB(floor + (peak - floor) * shape(t))   shape = power curve
-//   pan(t)  = depth * clamp(2*(t - peak_pos), -1, 1)  (passes L -> R through peak)
-//
-// Envelope Amount (slider9) bypasses everything when 0: Auto-Whoosh grains
-// already carry the baked curve; Live mode sets it to 1.
-//
-// The ReaBlender.lua UI writes the shape sliders (2..8) when the curve changes
-// and drives the playhead (1) every frame, so Lua owns the curve and the Brain
-// renders it sample-accurate — no zipper, no per-sample Lua.
-//
-// gmem layout (shared with ReaBlender_Filter.jsfx / ReaBlender_Visualizer.jsfx):
-//   gmem[8192..8195]  : band RMS levels (filters write)
-//   gmem[8200]        : playhead 0..1
-//   gmem[8201]        : envelope gain (linear)
-//   gmem[8202]        : doppler pan -1..1
-//
-// ponytail: power-curve shape (exponent from tension) not cubic beziers —
-// one line in Lua AND EEL, same result; switch if curves ever need an S-bend.
-
-function env_shape(t) local(ps, pe, ea, er) (
-  // identical curve to ReaBlender.lua's env_shape()
-  ps = max(0, slider2 - slider3*0.5);
-  pe = min(1, slider2 + slider3*0.5);
-  ea = 2^(slider4*1.5);
-  er = 2^(slider5*1.5);
-  t <= ps ? ( ps > 0 ? pow(t/ps, ea) : 1 )
-  : t >= pe ? ( pe < 1 ? pow((1-t)/(1-pe), er) : 0 )
-  : 1;
-);
-
-@init
-g = 0;  p = 0; // smoothed gain / pan state
-
-@slider
-// nothing precomputed; env_shape() is evaluated per sample from sliders
-
-@sample
-t = slider1; // playhead 0..1
-shape = env_shape(t);
-amt = slider9;
-gain_db = amt < 0.001 ? 0 : (slider7 + (slider6 - slider7) * shape);
-tgt_g = 10^(gain_db * (1/20)); // dB -> linear
-tgt_p = amt * slider8 * min(1, max(-1, (t - slider2) * 2));
-g += (tgt_g - g) * 0.002; // ~10 ms one-pole, kills param-update zipper
-p += (tgt_p - p) * 0.002;
-
-// linear pan: p = +1 hard right, -1 hard left
-spl0 = spl0 * g * (1 - max(p, 0));
-spl1 = spl1 * g * (1 - max(-p, 0));
-
-gmem[8200] = t;
-gmem[8201] = g;
-gmem[8202] = p;
-]==]
-
-local VISUAL_SOURCE = [==[
-desc:ReaBlender Visualizer (band meters + output scope + playhead)
-//tags: analyzer visualizer multiband sound design reablender
-//author: ReaperTools
-
-in_pin:Left Input
-in_pin:Right Input
-out_pin:Left Output
-out_pin:Right Output
-
-// Place on the [ReaBlender] parent folder, LAST in the FX chain. Audio passes
-// through untouched. Reads shared gmem:
-//   gmem[8192..8195]  band RMS levels written by ReaBlender_Filter.jsfx
-//   gmem[8200..8202]  playhead / envelope gain / doppler pan from ReaBlender_Brain.jsfx
-//
-// Top: scrolling peak scope of the summed output.
-// Middle: band bars  [SUB] violet, [LOW-MID] navy, [HIGH-MID] amber, [AIR] cyan.
-// Bottom: live playhead cursor + envelope gain dot.
-
-@init
-sc_pos = 0; sc_pk = 0; sc_cnt = 0; // scope ring-buffer state
-buf = 0; disp = 256; // scope ring 0..255, band-bar decay 256..259 (unset vars both = 0 -> overlap)
-
-@sample
-// passthrough: spl read-only, never written
-sc_pk = max(sc_pk, max(abs(spl0), abs(spl1)));
-sc_cnt += 1;
-sc_cnt >= 256 ? (
-  buf[sc_pos] = sc_pk;
-  sc_pos = (sc_pos + 1) % 256;
-  sc_pk = 0; sc_cnt = 0;
-);
-
-@gfx
-gfx_set(0.08, 0.09, 0.12, 1);
-gfx_rect(0, 0, gfx_w, gfx_h, 1);
-
-// -- summed-output scope -------------------------------------------------
-scope_h = gfx_h * 0.42;
-gfx_set(0.75, 0.82, 0.9, 0.9);
-i = 0;
-loop(256,
-  v = buf[(sc_pos + i) % 256];
-  x = (i / 256) * gfx_w;
-  gfx_line(x, scope_h - v * scope_h, x, scope_h + v * scope_h);
-  i += 1;
-);
-
-// -- band bars ------------------------------------------------------------
-bar_y = gfx_h * 0.52;
-bar_h = min(14, (gfx_h - bar_y - 26) / 4 - 3);
-lbl_w = 52;
-i = 0;
-loop(4,
-  v = max(gmem[8192 + i], disp[i] * 0.92); // peak-hold with decay
-  disp[i] = v;
-  db = 20 * log10(max(v, 0.00001));
-  frac = (db + 60) / 60;
-  frac < 0 ? frac = 0;
-  y = bar_y + i * (bar_h + 3);
-  i == 0 ? gfx_set(0.55, 0.45, 0.95, 1)   // SUB     violet
-  : i == 1 ? gfx_set(0.18, 0.35, 0.78, 1) // LOW-MID navy
-  : i == 2 ? gfx_set(0.92, 0.66, 0.16, 1) // HIGH-MID amber
-  : gfx_set(0.25, 0.85, 0.95, 1);         // AIR     cyan
-  gfx_rect(0, y, frac * (gfx_w - lbl_w), bar_h, 1);
-  gfx_set(0.85, 0.88, 0.92, 0.9);
-  gfx_x = gfx_w - lbl_w + 6;
-  gfx_y = y + bar_h * 0.5 - 6;
-  gfx_drawnumber(db, 1);
-  i += 1;
-);
-
-// -- live playhead + envelope ---------------------------------------------
-ph = min(max(gmem[8200], 0), 1);
-env = min(max(gmem[8201], 0), 4);
-pan = min(max(gmem[8202], -1), 1);
-py = gfx_h - 14;
-env_y = py - min(env, 1.2) * (gfx_h - bar_y - 30);
-
-gfx_set(1, 1, 1, 0.35);
-gfx_line(ph * gfx_w, bar_y - 6, ph * gfx_w, py + 4); // playhead cursor
-gfx_set(0.45, 0.93, 0.75, 0.9);
-gfx_rect(ph * gfx_w - 1, env_y, 3, 3, 1);            // env gain dot
-gfx_set(0.45, 0.93, 0.75, 0.5);
-gfx_line((1 + pan) * 0.5 * gfx_w, py - 2, (1 + pan) * 0.5 * gfx_w, py + 2); // doppler pan
-gfx_set(0.6, 0.6, 0.6, 0.5);
-gfx_x = 4; gfx_y = py - 6;
-gfx_drawnumber(ph, 2);
-]==]
-
-local function msg(s) r.ShowConsoleMsg(s .. "\n") end
-
-local function write_jsfx(filename, content)
-  local dir  = r.GetResourcePath() .. JSFX_DIR
-  local path = dir .. "/" .. filename
-  local f = io.open(path, "r")
-  if f then f:close() return path end
-  r.RecursiveCreateDirectory(dir, 0)
-  f = io.open(path, "w")
-  if not f then msg("Could not write " .. path) return nil end
-  f:write(content)
-  f:close()
-  return path
-end
-
-local function ensure_jsfx_files()
-  return write_jsfx(FILTER_FILE, FILTER_SOURCE)
-     and write_jsfx(BRAIN_FILE, BRAIN_SOURCE)
-     and write_jsfx(VISUAL_FILE, VISUAL_SOURCE)
-end
 
 ---------------------------------------------------------------------
 -- Helpers
@@ -403,1173 +68,734 @@ local function get_ext(tr, key)
   return v
 end
 
-local function set_ext(tr, key, val)
-  r.GetSetMediaTrackInfo_String(tr, key, val, true)
-end
+local function set_ext(tr, key, val) r.GetSetMediaTrackInfo_String(tr, key, val, true) end
 
--- ── FX identification (the bugfix core) ────────────────────────────────────
--- Matches BOTH the canonical filename ("ReaBlender_Filter") and the FX
--- description ("ReaBlender Filter Band"), normalized by stripping every
--- non-alphanumeric character. Validates the track pointer first, so stale
--- handles from a previous frame can never be dereferenced.
+local function valid(tr) return tr and r.ValidatePtr2(0, tr, "MediaTrack*") end
+local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
+local function track_idx(tr) return r.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER") - 1 end
+local function track_name(tr) local _, n = r.GetTrackName(tr) return n end
 
 local function strip(s) return (s:lower():gsub("[^%w]", "")) end
+-- the description of THIS filter; the old "ReaBlender Filter Band" must not match
+local FILTER_KEY = strip("ReaBlender Filter (LP / BP / HP")
 
-local FILTER_CANDIDATES = { strip("ReaBlender_Filter"),        strip("ReaBlender Filter Band") }
-local BRAIN_CANDIDATES  = { strip("ReaBlender_Brain"),         strip("ReaBlender Brain") }
+local function csv_nums(s)
+  local t = {}
+  for v in s:gmatch("[^,]+") do t[#t + 1] = tonumber(v) end
+  return t
+end
 
-local function find_fx(tr, candidates)
-  if not r.ValidatePtr2(0, tr, "MediaTrack*") then return -1 end
+
+---------------------------------------------------------------------
+-- State
+---------------------------------------------------------------------
+
+local ctx = r.ImGui_CreateContext("ReaBlender")
+local parent, parent_guid
+local rig                      -- last scan(parent)
+local xf, xw = {}, {}          -- crossover freq (Hz) / overlap (0..1)
+-- Q 0.7071 = Butterworth sections (LR4, flat-summing). Overlap 0..1 moves the two
+-- edges of crossover k apart by up to 1 octave each: band k's top edge goes up,
+-- band k+1's bottom edge goes down.
+local Q = 0.7071
+local function hi_edge(k) return clamp(xf[k] * 2 ^ xw[k], 20, 20000) end
+local function lo_edge(k) return clamp(xf[k] / 2 ^ xw[k], 20, 20000) end
+local status = ""
+local last_sig
+local levels = {}              -- smoothed dB per band track
+local fx_list, vis_pick, vis_filter = nil, r.GetExtState(SECTION, "vis_pick"), ""
+local rename = { tr = nil, buf = "", open = false }
+local todo                     -- deferred structural action (never mutate mid-draw)
+local quit                     -- stop the loop (set by tear_down or the close prompt)
+local close_ask                 -- window X / Esc pressed: ask keep vs tear down
+
+---------------------------------------------------------------------
+-- Rig model. Structure comes from folder depth under the parent:
+--   level 1 = band, level 2 = bucket (deeper tracks belong to their bucket)
+---------------------------------------------------------------------
+
+local function scan(p)
+  local m = { parent = p, bands = {}, last = track_idx(p) }
+  if r.GetMediaTrackInfo_Value(p, "I_FOLDERDEPTH") ~= 1 then return m end
+  local level, i, n = 1, track_idx(p) + 1, r.CountTracks(0)
+  while i < n and level > 0 do
+    local tr = r.GetTrack(0, i)
+    if level == 1 then
+      m.bands[#m.bands + 1] = { tr = tr, buckets = {} }
+    elseif level == 2 then
+      local b = m.bands[#m.bands]
+      b.buckets[#b.buckets + 1] = tr
+    end
+    level = level + r.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH")
+    i = i + 1
+  end
+  m.last = i - 1
+  return m
+end
+
+-- Write folder depths from the model (project order must already match it).
+-- The last rig track also closes the parent plus whatever the parent closed before.
+local function apply_depths(m, outer)
+  r.SetMediaTrackInfo_Value(m.parent, "I_FOLDERDEPTH", 1)
+  for bi, b in ipairs(m.bands) do
+    local last_band, nb = bi == #m.bands, #b.buckets
+    local bd = 0
+    if nb > 0 then bd = 1 elseif last_band then bd = outer - 1 end
+    r.SetMediaTrackInfo_Value(b.tr, "I_FOLDERDEPTH", bd)
+    for k, bt in ipairs(b.buckets) do
+      local d = 0
+      if k == nb then d = last_band and (outer - 2) or -1 end
+      r.SetMediaTrackInfo_Value(bt, "I_FOLDERDEPTH", d)
+    end
+  end
+end
+
+local function outer_depth() return tonumber(get_ext(parent, EXT_OUTER)) or 0 end
+
+local function new_track(idx, name)
+  r.InsertTrackAtIndex(idx, false)
+  local tr = r.GetTrack(0, idx)
+  r.GetSetMediaTrackInfo_String(tr, "P_NAME", name, true)
+  return tr
+end
+
+local function band_name(i, n)
+  return "[" .. ((n == #DEF_NAMES and DEF_NAMES[i]) or ("Band " .. i)) .. "]"
+end
+
+local function sig_of(m)
+  local t = { #m.bands }
+  for _, b in ipairs(m.bands) do
+    t[#t + 1] = r.GetTrackGUID(b.tr) .. #b.buckets
+  end
+  return table.concat(t, "|")
+end
+
+local function item_count(trs)
+  local n = 0
+  for _, tr in ipairs(trs) do n = n + r.CountTrackMediaItems(tr) end
+  return n
+end
+
+---------------------------------------------------------------------
+-- Crossovers and filter FX
+---------------------------------------------------------------------
+
+local function save_xover()
+  local f, w = {}, {}
+  for i = 1, #xf do f[i] = string.format("%.3f", xf[i]); w[i] = string.format("%.4f", xw[i]) end
+  set_ext(parent, EXT_XF, table.concat(f, ","))
+  set_ext(parent, EXT_XW, table.concat(w, ","))
+end
+
+-- keep exactly nbands-1 crossovers, ordered and in range
+local function fit_xover(nbands)
+  while #xf < nbands - 1 do
+    local last = xf[#xf] or 500
+    xf[#xf + 1] = math.min(20000, math.sqrt(last * 20000))
+    xw[#xw + 1] = 0
+  end
+  while #xf > nbands - 1 do xf[#xf] = nil; xw[#xw] = nil end
+  for i = 1, #xf do
+    xf[i] = clamp(xf[i], (xf[i - 1] or 20), 20000)
+    xw[i] = clamp(xw[i] or 0, 0, 1)
+  end
+end
+
+local function load_xover(nbands)
+  xf, xw = csv_nums(get_ext(parent, EXT_XF)), csv_nums(get_ext(parent, EXT_XW))
+  if #xf == 0 then for i = 1, nbands - 1 do xf[i] = DEF_XF[i] or 8000 end end
+  fit_xover(nbands)
+  save_xover()
+end
+
+local function find_fx(tr)
   for i = 0, r.TrackFX_GetCount(tr) - 1 do
     local _, name = r.TrackFX_GetFXName(tr, i, "")
-    local n = strip(name)
-    for _, w in ipairs(candidates) do
-      if n:find(w, 1, true) then return i end
-    end
+    if strip(name):find(FILTER_KEY, 1, true) then return i end
   end
   return -1
 end
 
--- TrackFX_SetParam takes the parameter's NATIVE value (Hz for the cutoff
--- sliders, 0..3 for the mode slider) — NOT a normalized 0..1.
-local function set_param_if_changed(tr, fx, idx, val)
-  local v = r.TrackFX_GetParam(tr, fx, idx)
-  if math.abs(v - val) > 0.0005 then r.TrackFX_SetParam(tr, fx, idx, val) end
+local function ensure_fx(tr)
+  local fx = find_fx(tr)
+  if fx < 0 then fx = r.TrackFX_AddByName(tr, "ReaBlenderFilter", false, -1) end
+  if fx < 0 then fx = r.TrackFX_AddByName(tr, "ReaBlenderFilter.jsfx", false, -1) end
+  return fx
 end
 
--- Read the band mode range-safely: works whether GetParam hands back native
--- (v = 0..3, min 0, max 3) or normalized (v = 0..1, min 0, max 1) values.
-local function read_band_mode(tr, fx)
-  local v, mn, mx = r.TrackFX_GetParam(tr, fx, 0)
-  local span = (mx - mn)
-  if span <= 0 then return 0 end
-  local m = math.floor((v - mn) / span * 3 + 0.5)
-  if m < 0 then m = 0 elseif m > 3 then m = 3 end
-  return m
+-- TrackFX_SetParam takes NATIVE values (Hz, dB, 0/1/2), not 0..1
+local function set_param(tr, fx, idx, val)
+  if math.abs(r.TrackFX_GetParam(tr, fx, idx) - val) > 0.0005 then r.TrackFX_SetParam(tr, fx, idx, val) end
 end
 
-local function time_selection()
-  local s, e = r.GetSet_LoopTimeRange(false, false, 0, 0, false)
-  return (e > s + 0.01), s, e
-end
-
----------------------------------------------------------------------
--- Item cloning (audio only; MIDI can't be cloned via source copy)
----------------------------------------------------------------------
-
-local ITEM_PROPS = {
-  "D_POSITION", "D_LENGTH", "D_VOL", "D_PAN", "D_PLAYRATE",
-  "B_LOOPSRC", "B_MUTE", "D_FADEINLEN", "D_FADEOUTLEN",
-  "D_FADEINLEN_AUTO", "D_FADEOUTLEN_AUTO", "C_FADEINSHAPE", "C_FADEOUTSHAPE",
-  "D_SNAPOFFSET", "I_CUSTOMCOLOR",
-}
-
--- GetMediaSourceType returns a type string ("WAVE", "MIDI", ...), not a number
-local function is_audio(src)
-  local t = src and r.GetMediaSourceType(src) or ""
-  return t ~= "" and t ~= "EMPTY" and not t:find("MIDI")
-end
-
--- ponytail: clones active take only, take FX/envs not copied; MIDI items are
--- left in place (warned) — upgrade path: copy/paste actions or take copies
-local function clone_item(it, dest)
-  local src_tk = r.GetActiveTake(it)
-  if not src_tk then return false end
-  local source = r.GetMediaItemTake_Source(src_tk)
-  if not is_audio(source) then return false end -- MIDI/empty
-
-  local new = r.AddMediaItemToTrack(dest)
-  local tk = r.AddTakeToMediaItem(new)
-  r.SetMediaItemTake_Source(tk, source)
-  for _, k in ipairs(ITEM_PROPS) do
-    r.SetMediaItemInfo_Value(new, k, r.GetMediaItemInfo_Value(it, k))
-  end
-  r.SetMediaItemTakeInfo_Value(tk, "D_STARTOFFS",  r.GetMediaItemTakeInfo_Value(src_tk, "D_STARTOFFS"))
-  r.SetMediaItemTakeInfo_Value(tk, "D_VOL",        r.GetMediaItemTakeInfo_Value(src_tk, "D_VOL"))
-  r.SetMediaItemTakeInfo_Value(tk, "D_PAN",        r.GetMediaItemTakeInfo_Value(src_tk, "D_PAN"))
-  r.SetMediaItemTakeInfo_Value(tk, "D_PLAYRATE",   r.GetMediaItemTakeInfo_Value(src_tk, "D_PLAYRATE"))
-  r.SetMediaItemTakeInfo_Value(tk, "B_PPITCH",     r.GetMediaItemTakeInfo_Value(src_tk, "B_PPITCH"))
-  local _, name = r.GetSetMediaItemTakeInfo_String(src_tk, "P_NAME", "", false)
-  if name ~= "" then r.GetSetMediaItemTakeInfo_String(tk, "P_NAME", name, true) end
-  return true
-end
-
----------------------------------------------------------------------
--- State + persistence (ExtState "ReaBlender")
----------------------------------------------------------------------
-
-local state = {
-  -- crossovers
-  f1 = 150, f2 = 2000, f3 = 8000,
-  -- whoosh envelope (mirrored by the Brain)
-  peak_pos = 0.5, hold = 0.08, rise = 0.5, fall = 0.5,
-  peak_db = 0, floor_db = -60, doppler_depth = 0.7,
-  -- granular engine
-  grain_size = 0.12, density = 60, grain_pitch_rand = 15, grain_vol_rand = 10,
-  playback_mode = 0,
-  -- modes / options
-  live = false, auto_sync = true,
-  playhead = 0.5,
-  -- runtime
-  status_msg = "Ready",
-  curve_dirty = true,
-  is_mono = false,
-}
-
-local SETTINGS_SECTION = "ReaBlender"
-local MAX_PRESETS = 5
-local PRESET_KEYS = {
-  "f1", "f2", "f3", "peak_pos", "hold", "rise", "fall", "peak_db", "floor_db",
-  "doppler_depth", "grain_size", "density", "grain_pitch_rand", "grain_vol_rand",
-  "playback_mode",
-}
-
-local function serialize_state()
-  local str = ""
-  for _, k in ipairs(PRESET_KEYS) do
-    str = str .. k .. "=" .. tostring(state[k]) .. "|"
-  end
-  return str
-end
-
-local function apply_state_str(str)
-  for k, v in string.gmatch(str or "", "([^=]+)=([^|]+)|") do
-    if state[k] ~= nil then state[k] = tonumber(v) or state[k] end
-  end
-end
-
-local function save_settings()
-  r.SetExtState(SETTINGS_SECTION, "state", serialize_state(), true)
-end
-
-local function load_settings()
-  apply_state_str(r.GetExtState(SETTINGS_SECTION, "state"))
-end
-
-local function has_preset(slot)
-  return r.GetExtState(SETTINGS_SECTION, "preset_" .. slot) ~= ""
-end
-
-local function load_preset(slot)
-  apply_state_str(r.GetExtState(SETTINGS_SECTION, "preset_" .. slot))
-  state.curve_dirty = true
-  state.status_msg = "Loaded preset " .. slot
-end
-
-local function save_preset(slot)
-  r.SetExtState(SETTINGS_SECTION, "preset_" .. slot, serialize_state(), true)
-  state.status_msg = "Saved preset " .. slot
-end
-
----------------------------------------------------------------------
--- Rig engine
----------------------------------------------------------------------
-
-local parent   -- rig parent track (the UI target)
-
--- direct children of a folder parent, walking I_FOLDERDEPTH (no GUID storage)
-local function folder_children(par)
-  local pidx = math.floor(r.GetMediaTrackInfo_Value(par, "IP_TRACKNUMBER")) - 1
-  local kids, level = {}, 0
-  for i = pidx + 1, r.CountTracks(0) - 1 do
-    local tr = r.GetTrack(0, i)
-    if level == 0 then kids[#kids + 1] = tr end
-    level = level + r.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH")
-    if level <= 0 then break end
-  end
-  return kids
-end
-
--- the 4 bucket tracks, keyed by band mode 0..3, found via P_EXT marker
-local function rig_buckets(par)
-  local out = {}
-  for _, tr in ipairs(folder_children(par)) do
-    local mode = tonumber(get_ext(tr, EXT_BUCKET))
-    if mode and mode >= 0 and mode <= 3 then out[mode] = tr end
-  end
-  return out
-end
-
-local function find_or_make_grains_track(bucket, is_last_band)
-  local bidx = math.floor(r.GetMediaTrackInfo_Value(bucket, "IP_TRACKNUMBER")) - 1
-  if r.GetMediaTrackInfo_Value(bucket, "I_FOLDERDEPTH") == 1 then
-    local level = 0
-    for i = bidx + 1, r.CountTracks(0) - 1 do
-      local tr = r.GetTrack(0, i)
-      if level == 0 and get_ext(tr, EXT_GRAINS) == "1" then return tr end
-      level = level + r.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH")
-      if level <= 0 then break end
-    end
-    r.InsertTrackAtIndex(bidx + 1, false) -- first child, existing terminator unchanged
-    local g = r.GetTrack(0, bidx + 1)
-    r.GetSetMediaTrackInfo_String(g, "P_NAME", "[Grains]", true)
-    set_ext(g, EXT_GRAINS, "1")
-    return g
-  end
-  -- childless bucket: turn it into a folder with [Grains] as terminator
-  r.SetMediaTrackInfo_Value(bucket, "I_FOLDERDEPTH", 1)
-  r.InsertTrackAtIndex(bidx + 1, false)
-  local g = r.GetTrack(0, bidx + 1)
-  r.GetSetMediaTrackInfo_String(g, "P_NAME", "[Grains]", true)
-  set_ext(g, EXT_GRAINS, "1")
-  -- the last band's terminator must close its folder AND the rig folder
-  r.SetMediaTrackInfo_Value(g, "I_FOLDERDEPTH", is_last_band and -2 or -1)
-  return g
-end
-
--- push f1/f2/f3 to every band filter under the rig folder; the filter's own
--- mode (slider1) decides which cutoffs it needs, so names/GUIDs don't matter
-local function apply_crossovers()
-  if not r.ValidatePtr2(0, parent, "MediaTrack*") then return 0 end
-  local applied = 0
-  for mode = 0, 3 do
-    local tr = rig_buckets(parent)[mode]
-    if tr then
-      local fx = find_fx(tr, FILTER_CANDIDATES)
-      if fx >= 0 then
-        local m = read_band_mode(tr, fx)
-        if m == 0 then
-          set_param_if_changed(tr, fx, 1, state.f1)
-        elseif m == 1 then
-          set_param_if_changed(tr, fx, 1, state.f1)
-          set_param_if_changed(tr, fx, 2, state.f2)
-        elseif m == 2 then
-          set_param_if_changed(tr, fx, 2, state.f2)
-          set_param_if_changed(tr, fx, 3, state.f3)
-        else
-          set_param_if_changed(tr, fx, 3, state.f3)
-        end
-        applied = applied + 1
-      end
-    end
-  end
-  set_ext(parent, EXT_F1, string.format("%.2f", state.f1))
-  set_ext(parent, EXT_F2, string.format("%.2f", state.f2))
-  set_ext(parent, EXT_F3, string.format("%.2f", state.f3))
-  return applied
-end
-
--- write the whoosh curve to the Brain; values are the Brain's NATIVE slider
--- values, indices per BRAIN_IDX (must match the JSFX slider declarations)
-local function apply_brain_curve()
-  if not r.ValidatePtr2(0, parent, "MediaTrack*") then return false end
-  local fx = find_fx(parent, BRAIN_CANDIDATES)
-  if fx < 0 then return false end
-  local p = BRAIN_IDX
-  set_param_if_changed(parent, fx, p.peak_pos, state.peak_pos)
-  set_param_if_changed(parent, fx, p.hold,     state.hold)
-  set_param_if_changed(parent, fx, p.rise,     state.rise)
-  set_param_if_changed(parent, fx, p.fall,     state.fall)
-  set_param_if_changed(parent, fx, p.peak_db,  state.peak_db)
-  set_param_if_changed(parent, fx, p.floor_db, state.floor_db)
-  set_param_if_changed(parent, fx, p.doppler,  state.doppler_depth)
-  set_param_if_changed(parent, fx, p.amount,   state.live and 1 or 0)
-  return true
-end
-
-local function sync_rig()
-  local n = apply_crossovers()
-  if apply_brain_curve() then state.curve_dirty = false end
-  state.status_msg = n > 0
-    and ("Synced — " .. n .. " band filter(s) at " ..
-         string.format("%.0f/%.0f/%.0f Hz", state.f1, state.f2, state.f3))
-    or "No band filters found on the rig's bucket tracks."
-end
-
--- Create mode: bucket rig on a plain selected track
-local function create_rig(src)
-  -- guard: don't nest the rig inside an existing folder structure
-  if r.GetMediaTrackInfo_Value(src, "I_FOLDERDEPTH") == 1 then
-    msg("Selected track is already a folder parent — select a plain (non-folder) track.")
-    return nil
-  end
-
-  local _, orig = r.GetTrackName(src)
-  if orig == "" then orig = "Track" end
-
-  r.Undo_BeginBlock2(0)
-  r.PreventUIRefresh(1)
-
-  -- the source track becomes the rig folder parent: it keeps its FX chain
-  -- (now post-split) and gains Brain + Visualizer
-  r.SetMediaTrackInfo_Value(src, "I_FOLDERDEPTH", 1)
-  r.GetSetMediaTrackInfo_String(src, "P_NAME", "[ReaBlender] " .. orig, true)
-
-  local idx = math.floor(r.GetMediaTrackInfo_Value(src, "IP_TRACKNUMBER")) - 1
-
-  local items = {}
-  for i = 0, r.CountTrackMediaItems(src) - 1 do
-    items[#items + 1] = r.GetTrackMediaItem(src, i)
-  end
-
-  local midi_left = 0
-  for i, b in ipairs(BANDS) do
-    local is_last = (i == #BANDS)
-    r.InsertTrackAtIndex(idx + i, false)
-    local tr = r.GetTrack(0, idx + i)
-    r.GetSetMediaTrackInfo_String(tr, "P_NAME", b.name, true)
-    set_ext(tr, EXT_BUCKET, tostring(b.mode))
-
-    -- bucket holds its [Grains] child, so it is a folder from the start;
-    -- sub-tracks added later inherit the bucket's routing
-    r.SetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH", 1)
-    r.InsertTrackAtIndex(idx + i + 1, false)
-    local g = r.GetTrack(0, idx + i + 1)
-    r.GetSetMediaTrackInfo_String(g, "P_NAME", "[Grains]", true)
-    set_ext(g, EXT_GRAINS, "1")
-    r.SetMediaTrackInfo_Value(g, "I_FOLDERDEPTH", is_last and -2 or -1)
-    r.SetMediaTrackInfo_Value(tr, "I_CUSTOMCOLOR",
-      r.ColorToNative(b.rgb[1], b.rgb[2], b.rgb[3]) | 0x1000000)
-
-    -- band filter (defaults 150 / 2000 / 8000 Hz, adjustable live in the UI)
-    local fx = r.TrackFX_AddByName(tr, "SoundDesignTools/ReaBlender_Filter", false, -1)
-    if fx < 0 then fx = r.TrackFX_AddByName(tr, "ReaBlender_Filter", false, -1) end
+-- Push crossover state into every band filter (band i sits between crossovers i-1 and i).
+local function sync(m)
+  local n = #m.bands
+  fit_xover(n)
+  for i, b in ipairs(m.bands) do
+    local fx = ensure_fx(b.tr)
     if fx < 0 then
-      msg("Failed to insert ReaBlender_Filter.jsfx on " .. b.name ..
-          " (if the files were just written, restart REAPER and run again).")
-    else
-      r.TrackFX_SetParam(tr, fx, 0, b.mode) -- slider1: mode (native 0..3)
-      if b.u1 then r.TrackFX_SetParam(tr, fx, 1, state.f1) end
-      if b.u2 then r.TrackFX_SetParam(tr, fx, 2, state.f2) end
-      if b.u3 then r.TrackFX_SetParam(tr, fx, 3, state.f3) end
+      status = "ReaBlenderFilter.jsfx not found. Install it with ReaPack and relaunch."
+      return
     end
-
-    -- bucket ingredients: clone every audio item into this band
-    for _, it in ipairs(items) do
-      if not clone_item(it, tr) then midi_left = midi_left + 1 end
-    end
-    idx = idx + 1 -- account for the grains track we just inserted
+    set_param(b.tr, fx, P_TYPE, i == 1 and 0 or (i == n and 2 or 1))
+    set_param(b.tr, fx, P_LOW_HZ, i > 1 and lo_edge(i - 1) or 20)
+    set_param(b.tr, fx, P_LOW_Q, Q)
+    set_param(b.tr, fx, P_HIGH_HZ, i < n and hi_edge(i) or 20000)
+    set_param(b.tr, fx, P_HIGH_Q, Q)
   end
-
-  -- originals: remove cloned ones, leave unclonable (MIDI) items on the parent
-  for _, it in ipairs(items) do
-    local tk = r.GetActiveTake(it)
-    if tk and is_audio(r.GetMediaItemTake_Source(tk)) then r.DeleteTrackMediaItem(src, it) end
-  end
-
-  -- Brain (live envelope/doppler) first, Visualizer last, on the parent
-  local bfx = r.TrackFX_AddByName(src, "SoundDesignTools/ReaBlender_Brain", false, -1)
-  if bfx < 0 then bfx = r.TrackFX_AddByName(src, "ReaBlender_Brain", false, -1) end
-  if bfx < 0 then msg("Failed to insert ReaBlender_Brain.jsfx on the rig parent.") end
-  local vfx = r.TrackFX_AddByName(src, "SoundDesignTools/ReaBlender_Visualizer", false, -1)
-  if vfx < 0 then msg("Failed to insert ReaBlender_Visualizer.jsfx on the rig parent.") end
-
-  -- persist rig state on the parent
-  set_ext(src, EXT_PARENT, "1")
-  set_ext(src, EXT_F1, string.format("%.2f", state.f1))
-  set_ext(src, EXT_F2, string.format("%.2f", state.f2))
-  set_ext(src, EXT_F3, string.format("%.2f", state.f3))
-
-  r.Undo_EndBlock2(0, "Create ReaBlender rig", -1)
-  r.PreventUIRefresh(-1)
-  r.UpdateArrange()
-
-  if midi_left > 0 then
-    msg(string.format("Warning: %d MIDI item(s) can't be cloned into buckets — " ..
-      "they were left on the parent (they play unfiltered). Move/copy them manually.", midi_left))
-  end
-  msg("ReaBlender rig created on '[ReaBlender] " .. orig .. "'.")
-  return src
 end
 
 ---------------------------------------------------------------------
--- Generation: Auto-Whoosh (grains scattered into each bucket's [Grains])
+-- Structural actions (all undoable)
 ---------------------------------------------------------------------
 
--- the envelope curve shared with ReaBlender_Brain.jsfx (power-curve shape)
-local function env_shape(t, pk, hold, rise, fall)
-  local ps = math.max(0, pk - hold * 0.5)
-  local pe = math.min(1, pk + hold * 0.5)
-  if t <= ps then
-    local lt = ps > 0 and t / ps or 0
-    return lt ^ (2 ^ (rise * 1.5))
-  elseif t >= pe then
-    local lt = pe < 1 and (1 - t) / (1 - pe) or 0
-    return lt ^ (2 ^ (fall * 1.5))
-  end
-  return 1
-end
-
--- doppler pan curve shared with the Brain
-local function doppler_pan(t, pk, depth)
-  local p = depth * (t - pk) * 2
-  return math.max(-1, math.min(1, p))
-end
-
-local function collect_bucket_sources(btr)
-  local sources = {}
-  for i = 0, r.CountTrackMediaItems(btr) - 1 do
-    local it = r.GetTrackMediaItem(btr, i)
-    local tk = r.GetActiveTake(it)
-    if tk then
-      local src = r.GetMediaItemTake_Source(tk)
-      if is_audio(src) then
-        -- returns (length_seconds, is_in_quarter_notes); MIDI is filtered out above
-        local len = r.GetMediaSourceLength(src)
-        sources[#sources + 1] = {
-          src = src, len = len or 0,
-          offs = r.GetMediaItemTakeInfo_Value(tk, "D_STARTOFFS"),
-        }
-      end
-    end
-  end
-  return sources
-end
-
--- scatter grains for one bucket onto its [Grains] track, glued into one item
-local function scatter_bucket(btr, gtr, sel_s, sel_e)
-  local sources = collect_bucket_sources(btr)
-  if #sources == 0 then return 0 end
-
-  local win_dur = sel_e - sel_s
-  local t = sel_s
-  local read_head = 0
-  local count = 0
-  local grain_items = {}
-
-  while t < sel_e do
-    local grain_s = state.grain_size * (0.8 + math.random() * 0.4)
-
-    -- pitch randomization via D_PLAYRATE keeps item_len = grain_s / rate
-    -- (slice alignment), never D_PITCH (varispeed changes duration)
-    local rate = 1.0
-    if state.grain_pitch_rand > 0 then
-      rate = 1.0 + (math.random() - 0.5) * 2.0 * (state.grain_pitch_rand / 100.0)
-    end
-    local item_len = grain_s / rate
-    if t + item_len > sel_e then break end
-
-    -- density remapped to a safe overlap window: 0% -> 15%, 100% -> 75%
-    -- (a 15% floor guarantees a crossfade at every grain join, no clicks)
-    local dn = state.density / 100.0
-    local overlap_s = item_len * (0.15 + dn * 0.60)
-    local hop_s = math.max(0.001, item_len - overlap_s)
-
-    local s = sources[math.random(#sources)]
-    local max_offs = math.max(0.0, s.len - grain_s)
-    local base_pos
-
-    local m = state.playback_mode
-    if m == 1 then        -- Reverse: sweep the source backwards
-      read_head = math.min(1.0, read_head + (hop_s / win_dur))
-      base_pos = (1.0 - read_head) * max_offs
-    elseif m == 2 then    -- Ping-Pong
-      read_head = math.min(1.0, read_head + (hop_s / win_dur))
-      local ph = (read_head * 2.0) % 2.0
-      base_pos = (ph < 1.0 and ph or 2.0 - ph) * max_offs
-    elseif m == 3 then    -- Random
-      base_pos = math.random() * max_offs
-    else                  -- Forward
-      read_head = math.min(1.0, read_head + (hop_s / win_dur))
-      base_pos = read_head * max_offs
-    end
-    base_pos = math.max(0.0, math.min(max_offs, base_pos))
-
-    local tnorm = (t - sel_s) / win_dur
-    local v = env_shape(tnorm, state.peak_pos, state.hold, state.rise, state.fall)
-    if state.grain_vol_rand > 0 then
-      v = v * (1.0 + (math.random() - 0.5) * 2.0 * (state.grain_vol_rand / 100.0))
-    end
-    v = math.max(0.0, v)
-
-    local ni = r.AddMediaItemToTrack(gtr)
-    r.SetMediaItemInfo_Value(ni, "D_POSITION", t)
-    r.SetMediaItemInfo_Value(ni, "D_LENGTH", item_len)
-    r.SetMediaItemInfo_Value(ni, "B_LOOPSRC", 0)
-    r.SetMediaItemInfo_Value(ni, "D_VOL", v)
-    r.SetMediaItemInfo_Value(ni, "D_PAN", doppler_pan(tnorm, state.peak_pos, state.doppler_depth))
-
-    local mf = item_len * 0.49
-    r.SetMediaItemInfo_Value(ni, "D_FADEINLEN",  math.min(overlap_s * 0.5, mf))
-    r.SetMediaItemInfo_Value(ni, "D_FADEOUTLEN", math.min(overlap_s * 0.5, mf))
-
-    local tk = r.AddTakeToMediaItem(ni)
-    r.SetMediaItemTake_Source(tk, s.src)
-    r.SetMediaItemTakeInfo_Value(tk, "D_STARTOFFS", s.offs + base_pos)
-    if rate ~= 1.0 then r.SetMediaItemTakeInfo_Value(tk, "D_PLAYRATE", rate) end
-
-    grain_items[#grain_items + 1] = ni
-    count = count + 1
-    t = t + hop_s
-  end
-
-  -- glue this bucket's grains into one item
-  if #grain_items > 1 then
-    r.SelectAllMediaItems(0, false)
-    for _, gi in ipairs(grain_items) do r.SetMediaItemSelected(gi, true) end
-    r.Main_OnCommand(40362, 0) -- Item: Glue items
-  end
-  return count
-end
-
-local function generate_whoosh()
-  if not r.ValidatePtr2(0, parent, "MediaTrack*") then return end
-  local has_ts, sel_s, sel_e = time_selection()
-  if not has_ts then
-    state.status_msg = "Error — make a time selection first"
-    return
-  end
-
-  r.Undo_BeginBlock2(0)
+local function with_undo(label, fn)
+  r.Undo_BeginBlock()
   r.PreventUIRefresh(1)
-
-  local total, buckets_used = 0, 0
-  local bks = rig_buckets(parent)
-  for mode = 0, 3 do
-    local btr = bks[mode]
-    if btr and r.CountTrackMediaItems(btr) > 0 then
-      local gtr = find_or_make_grains_track(btr, mode == 3)
-      local n = scatter_bucket(btr, gtr, sel_s, sel_e)
-      total = total + n
-      if n > 0 then buckets_used = buckets_used + 1 end
-    end
-  end
-
-  r.Undo_EndBlock2(0, "ReaBlender: generate whoosh", -1)
+  fn()
   r.PreventUIRefresh(-1)
+  r.TrackList_AdjustWindows(false)
   r.UpdateArrange()
-
-  state.status_msg = total > 0
-    and string.format("Done — %d grains across %d bucket(s)", total, buckets_used)
-    or "Error — no bucket has audio ingredients to granulate"
+  r.Undo_EndBlock("ReaBlender: " .. label, -1)
 end
 
--- remove every [Grains] track from the rig; flatten a bucket that only held one
-local function clear_grains()
-  if not r.ValidatePtr2(0, parent, "MediaTrack*") then return end
-  r.Undo_BeginBlock2(0)
-  r.PreventUIRefresh(1)
-  local removed = 0
-  for mode = 0, 3 do
-    local btr = rig_buckets(parent)[mode]
-    if btr then
-      local grains, n_kids = {}, 0
-      if r.GetMediaTrackInfo_Value(btr, "I_FOLDERDEPTH") == 1 then
-        local kids = folder_children(btr)
-        n_kids = #kids
-        for _, tr in ipairs(kids) do
-          if get_ext(tr, EXT_GRAINS) == "1" then grains[#grains + 1] = tr end
-        end
+local function create_rig(p)
+  local d0 = r.GetMediaTrackInfo_Value(p, "I_FOLDERDEPTH")
+  if d0 > 0 then
+    r.ShowMessageBox("Select a track that is not already a folder.", "ReaBlender", 0)
+    return false
+  end
+  parent = p
+  with_undo("create rig", function()
+    local m, idx, nb = { parent = p, bands = {} }, track_idx(p) + 1, #DEF_NAMES
+    for bi = 1, nb do
+      local b = { tr = new_track(idx, band_name(bi, nb)), buckets = {} }
+      idx = idx + 1
+      for k = 1, DEF_BUCKETS do
+        b.buckets[k] = new_track(idx, "Bucket " .. k)
+        idx = idx + 1
       end
-      for _, gtr in ipairs(grains) do
-        r.DeleteTrack(gtr)
-        removed = removed + 1
-      end
-      -- bucket that only held grains: un-folder it (last band closes the rig folder).
-      -- Counted before deleting: folder_children() of a now-empty folder would
-      -- walk into the next bucket. Skipped if REAPER already fixed the depth.
-      if #grains > 0 and #grains == n_kids
-         and r.GetMediaTrackInfo_Value(btr, "I_FOLDERDEPTH") == 1 then
-        r.SetMediaTrackInfo_Value(btr, "I_FOLDERDEPTH", mode == 3 and -1 or 0)
-      end
+      m.bands[bi] = b
     end
+    set_ext(p, EXT_PARENT, "1")
+    set_ext(p, EXT_OUTER, tostring(d0))
+    apply_depths(m, d0)
+    xf, xw = {}, {}
+    load_xover(nb)
+    sync(m)
+  end)
+  return true
+end
+
+local function add_band()
+  with_undo("add band", function()
+    local m = scan(parent)
+    local n = #m.bands + 1
+    if n > MAX_BANDS then return end
+    local idx = m.last + 1
+    local b = { tr = new_track(idx, "[Band " .. n .. "]"), buckets = {} }
+    for k = 1, DEF_BUCKETS do b.buckets[k] = new_track(idx + k, "Bucket " .. k) end
+    m.bands[n] = b
+    apply_depths(m, outer_depth())
+    fit_xover(n)
+    save_xover()
+    sync(m)
+  end)
+end
+
+local function delete_band(bi)
+  local m = scan(parent)
+  if #m.bands <= MIN_BANDS then return end
+  local b = m.bands[bi]
+  local trs = { b.tr, table.unpack(b.buckets) }
+  if item_count(trs) > 0 and r.ShowMessageBox("This band has media items. Delete it anyway?", "ReaBlender", 4) ~= 6 then return end
+  with_undo("delete band", function()
+    for i = #trs, 1, -1 do r.DeleteTrack(trs[i]) end
+    table.remove(m.bands, bi)
+    table.remove(xf, math.min(bi, #xf)); table.remove(xw, math.min(bi, #xw))
+    apply_depths(m, outer_depth())
+    save_xover()
+    sync(m)
+  end)
+end
+
+local function move_band(bi, dir)
+  local m = scan(parent)
+  local to = bi + dir
+  if to < 1 or to > #m.bands then return end
+  with_undo("move band", function()
+    local sel = {}
+    for i = 0, r.CountSelectedTracks(0) - 1 do sel[#sel + 1] = r.GetSelectedTrack(0, i) end
+    r.SetOnlyTrackSelected(m.bands[bi].tr)
+    for _, bt in ipairs(m.bands[bi].buckets) do r.SetTrackSelected(bt, true) end
+    local before
+    if dir < 0 then before = track_idx(m.bands[to].tr)
+    elseif m.bands[to + 1] then before = track_idx(m.bands[to + 1].tr)
+    else before = m.last + 1 end
+    r.ReorderSelectedTracks(before, 0)
+    m.bands[bi], m.bands[to] = m.bands[to], m.bands[bi]
+    apply_depths(m, outer_depth())
+    r.SetOnlyTrackSelected(sel[1] or m.bands[to].tr)
+    for i = 2, #sel do r.SetTrackSelected(sel[i], true) end
+    sync(m)
+  end)
+end
+
+local function add_bucket(bi)
+  with_undo("add bucket", function()
+    local m = scan(parent)
+    local b = m.bands[bi]
+    local prev = b.buckets[#b.buckets] or b.tr
+    b.buckets[#b.buckets + 1] = new_track(track_idx(prev) + 1, "Bucket " .. (#b.buckets + 1))
+    apply_depths(m, outer_depth())
+  end)
+end
+
+local function delete_bucket(bi) -- removes the band's last bucket
+  local m = scan(parent)
+  local ki = #m.bands[bi].buckets
+  local bt = m.bands[bi].buckets[ki]
+  if not bt then return end
+  if r.CountTrackMediaItems(bt) > 0 and r.ShowMessageBox("This bucket has media items. Delete it anyway?", "ReaBlender", 4) ~= 6 then return end
+  with_undo("delete bucket", function()
+    r.DeleteTrack(bt)
+    table.remove(m.bands[bi].buckets, ki)
+    apply_depths(m, outer_depth())
+  end)
+end
+
+---------------------------------------------------------------------
+-- Visualizer picker (any installed FX, added last on the parent)
+---------------------------------------------------------------------
+
+local function load_fx_list()
+  fx_list = {}
+  if not r.EnumInstalledFX then return end -- REAPER 7+
+  local i = 0
+  while true do
+    local ok, name = r.EnumInstalledFX(i)
+    if not ok then break end
+    fx_list[#fx_list + 1] = name
+    i = i + 1
   end
-  r.Undo_EndBlock2(0, "ReaBlender: clear grains", -1)
-  r.PreventUIRefresh(-1)
-  r.UpdateArrange()
-  state.status_msg = removed > 0 and ("Cleared " .. removed .. " grains track(s).")
-                     or "No grains tracks found."
 end
 
--- move selected media items into a bucket track (clone + delete: robust
--- across items on any track, including items inside the rig)
-local function move_selection_to_bucket(mode)
-  local btr = rig_buckets(parent)[mode]
-  if not btr then return end
-  local n = r.CountSelectedMediaItems(0)
-  if n == 0 then
-    state.status_msg = "Select some media items first"
-    return
+local function find_vis()
+  local g = get_ext(parent, EXT_VIS)
+  if g == "" then return -1 end
+  for i = 0, r.TrackFX_GetCount(parent) - 1 do
+    if r.TrackFX_GetFXGUID(parent, i) == g then return i end
   end
-  -- snapshot first: deleting while indexing the selection skips items
-  local sel = {}
-  for i = 0, n - 1 do sel[#sel + 1] = r.GetSelectedMediaItem(0, i) end
-  r.Undo_BeginBlock2(0)
-  r.PreventUIRefresh(1)
-  local moved = 0
-  for _, it in ipairs(sel) do
-    local src_tr = r.GetMediaItem_Track(it)
-    if src_tr ~= btr and clone_item(it, btr) then
-      r.DeleteTrackMediaItem(src_tr, it)
-      moved = moved + 1
-    end
+  return -1
+end
+
+local function add_vis()
+  with_undo("add visualizer", function()
+    local fx = r.TrackFX_AddByName(parent, vis_pick, false, -1)
+    if fx < 0 then status = "Could not add " .. vis_pick return end
+    set_ext(parent, EXT_VIS, r.TrackFX_GetFXGUID(parent, fx))
+    r.TrackFX_Show(parent, fx, 3)
+  end)
+end
+
+local function remove_vis()
+  local fx = find_vis()
+  with_undo("remove visualizer", function()
+    if fx >= 0 then r.TrackFX_Delete(parent, fx) end
+    set_ext(parent, EXT_VIS, "")
+  end)
+end
+
+local function tear_down()
+  local m = scan(parent)
+  local trs = {}
+  for _, b in ipairs(m.bands) do
+    trs[#trs + 1] = b.tr
+    for _, bt in ipairs(b.buckets) do trs[#trs + 1] = bt end
   end
-  r.Undo_EndBlock2(0, "ReaBlender: add ingredients to bucket", -1)
-  r.PreventUIRefresh(-1)
-  r.UpdateArrange()
-  state.status_msg = "Added " .. moved .. " item(s) to " .. BANDS[mode + 1].name
+  local items = item_count(trs)
+  local msg = string.format("Delete %d band/bucket tracks%s and restore the parent track?", #trs,
+    items > 0 and (" including " .. items .. " media items") or "")
+  if r.ShowMessageBox(msg, "ReaBlender: tear down rig", 4) ~= 6 then return end
+  with_undo("tear down rig", function()
+    local vf = find_vis()
+    if vf >= 0 then r.TrackFX_Delete(parent, vf) end
+    for i = #trs, 1, -1 do r.DeleteTrack(trs[i]) end
+    r.SetMediaTrackInfo_Value(parent, "I_FOLDERDEPTH", outer_depth())
+    for _, k in ipairs({ EXT_PARENT, EXT_OUTER, EXT_XF, EXT_XW, EXT_VIS }) do set_ext(parent, k, "") end
+  end)
+  quit = true
 end
 
 ---------------------------------------------------------------------
--- Live performance mode
+-- UI
 ---------------------------------------------------------------------
 
-local function arm_live()
-  local has_ts, sel_s, sel_e = time_selection()
-  if not has_ts then
-    state.status_msg = "Error — make a time selection first"
-    return
-  end
-  r.GetSet_LoopTimeRange(true, true, sel_s, sel_e, true)
-  r.GetSetRepeat(1)     -- repeat on
-  r.OnPlayButton()
-  state.live = true
-  state.curve_dirty = true
-  state.status_msg = "Live — transport looping, playhead follows"
-end
+local W, H = 640, 760
+local L = { gutter = 8, level_w = 150, gain_w = 120, ms_w = 26, footer_h = 96, resp_h = 130 }
 
-local function stop_live()
-  r.OnStopButton()
-  state.live = false
-  state.curve_dirty = true
-  state.status_msg = "Stopped — back to Auto-Whoosh"
-end
-
--- playhead for this frame: follow transport in live mode, else the slider
-local function current_playhead()
-  local playing = (r.GetPlayState() & 1) == 1
-  if state.live and playing then
-    local sel_s, sel_e = r.GetSet_LoopTimeRange(false, true, 0, 0, false)
-    local pos = r.GetPlayPosition()
-    if sel_e > sel_s and pos >= sel_s and pos <= sel_e then
-      state.playhead = (pos - sel_s) / (sel_e - sel_s)
-    end
-  end
-  return state.playhead
-end
-
----------------------------------------------------------------------
--- Stem rendering (Stereo / Mono) via REAPER's render engine
----------------------------------------------------------------------
-
-local function render_stem(mono)
-  if not r.ValidatePtr2(0, parent, "MediaTrack*") then return end
-  local has_ts = time_selection()
-
-  r.SetOnlyTrackSelected(parent)
-
-  -- remember and restore the user's render settings we touch
-  local old_bounds  = r.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", 0, false)
-  local old_settings = r.GetSetProjectInfo(0, "RENDER_SETTINGS", 0, false)
-  local old_chan    = r.GetSetProjectInfo(0, "RENDER_CHANNELS", 0, false)
-  local _, old_dir  = r.GetSetProjectInfo_String(0, "RENDER_FILE", "", false)
-  local _, old_pat  = r.GetSetProjectInfo_String(0, "RENDER_PATTERN", "", false)
-
-  r.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", has_ts and 2 or 1, true) -- 2 = time sel, 1 = entire project
-  r.GetSetProjectInfo(0, "RENDER_SETTINGS", 2, true)                   -- 2 = stems only (selected tracks)
-  r.GetSetProjectInfo(0, "RENDER_CHANNELS", mono and 1 or 2, true)
-  r.GetSetProjectInfo_String(0, "RENDER_FILE", r.GetProjectPath(""), true)
-  r.GetSetProjectInfo_String(0, "RENDER_PATTERN", "ReaBlender stem", true)
-
-  r.Main_OnCommand(41824, 0) -- render using the (just-set) settings, auto-close dialog
-
-  r.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", old_bounds, true)
-  r.GetSetProjectInfo(0, "RENDER_SETTINGS", old_settings, true)
-  r.GetSetProjectInfo(0, "RENDER_CHANNELS", old_chan, true)
-  r.GetSetProjectInfo_String(0, "RENDER_FILE", old_dir, true)
-  r.GetSetProjectInfo_String(0, "RENDER_PATTERN", old_pat, true)
-
-  state.is_mono = mono
-  state.status_msg = "Rendering " .. (mono and "mono" or "stereo") .. " stem to " .. r.GetProjectPath("")
-end
-
----------------------------------------------------------------------
--- Theme (QikWhoosh style, 0xRRGGBBAA)
----------------------------------------------------------------------
-
-local ctx = r.ImGui_CreateContext("ReaBlender")
-
-local theme = {
-  WindowBg        = 0x1A1A1AFF,
-  ChildBg         = 0x1A1A1AFF,
-  PopupBg         = 0x202020FF,
-  Border          = 0x444444FF,
-  Separator       = 0x444444FF,
-  Text            = 0xE0E0E0FF,
-  TextDisabled    = 0x888888FF,
-  Button          = 0x202020FF,
-  ButtonHovered   = 0x333333FF,
-  ButtonActive    = 0x2D6D8CFF,
-  SliderGrab      = 0x2D6D8CFF,
-  CheckMark       = 0x2D6D8CFF,
-  Header          = 0x202020FF,
-  HeaderHovered   = 0x2D6D8CFF,
-  FrameBg         = 0x00000060,
-  FrameBgHovered  = 0x00000080,
-  WindowRounding  = 6,
-  FrameRounding   = 4,
-  GrabRounding    = 3,
-  ItemSpacingX    = 8,
-  ItemSpacingY    = 6,
-  FramePaddingX   = 6,
-  FramePaddingY   = 4,
-  WindowPaddingX  = 10,
-  WindowPaddingY  = 10,
-}
-
+local THEME_VARS, THEME_COLORS = 0, 0
 local function push_theme()
-  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_WindowPadding(), theme.WindowPaddingX, theme.WindowPaddingY)
-  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(),  theme.FramePaddingX,  theme.FramePaddingY)
-  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_ItemSpacing(),   theme.ItemSpacingX,   theme.ItemSpacingY)
-  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_WindowRounding(),theme.WindowRounding)
-  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameRounding(), theme.FrameRounding)
-  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_GrabRounding(),  theme.GrabRounding)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_WindowBg(),       theme.WindowBg)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ChildBg(),        theme.ChildBg)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_PopupBg(),        theme.PopupBg)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Border(),         theme.Border)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Separator(),      theme.Separator)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(),           theme.Text)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_TextDisabled(),   theme.TextDisabled)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(),         theme.Button)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(),  theme.ButtonHovered)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(),   theme.ButtonActive)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_SliderGrab(),     theme.SliderGrab)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_CheckMark(),      theme.CheckMark)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Header(),         theme.Header)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_HeaderHovered(),  theme.HeaderHovered)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBg(),        theme.FrameBg)
-  r.ImGui_PushStyleColor(ctx, r.ImGui_Col_FrameBgHovered(), theme.FrameBgHovered)
+  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_WindowPadding(), 10, 8)
+  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FramePadding(), 6, 4)
+  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_ItemSpacing(), L.gutter, 7)
+  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_WindowRounding(), 0)
+  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_FrameRounding(), 0)
+  r.ImGui_PushStyleVar(ctx, r.ImGui_StyleVar_GrabRounding(), 0)
+  THEME_VARS = 6
+  local cols = {
+    { r.ImGui_Col_WindowBg(), C.WindowBg }, { r.ImGui_Col_ChildBg(), C.ChildBg },
+    { r.ImGui_Col_PopupBg(), C.ChildBg }, { r.ImGui_Col_Border(), 0x00000000 },
+    { r.ImGui_Col_Text(), C.Text }, { r.ImGui_Col_TextDisabled(), C.TextDim },
+    { r.ImGui_Col_Button(), C.Button }, { r.ImGui_Col_ButtonHovered(), C.ButtonHovered },
+    { r.ImGui_Col_ButtonActive(), C.ButtonActive }, { r.ImGui_Col_SliderGrab(), C.Accent },
+    { r.ImGui_Col_FrameBg(), C.FrameBg }, { r.ImGui_Col_FrameBgHovered(), C.Button },
+    { r.ImGui_Col_FrameBgActive(), C.ButtonHovered }, { r.ImGui_Col_Header(), C.Button },
+    { r.ImGui_Col_HeaderHovered(), C.ButtonHovered }, { r.ImGui_Col_HeaderActive(), C.ButtonActive },
+    { r.ImGui_Col_TableRowBgAlt(), 0xFFFFFF08 },
+  }
+  for _, kv in ipairs(cols) do r.ImGui_PushStyleColor(ctx, kv[1], kv[2]) end
+  THEME_COLORS = #cols
 end
 
 local function pop_theme()
-  r.ImGui_PopStyleVar(ctx, 6)
-  r.ImGui_PopStyleColor(ctx, 16)
+  r.ImGui_PopStyleColor(ctx, THEME_COLORS)
+  r.ImGui_PopStyleVar(ctx, THEME_VARS)
 end
 
--- ── UI helpers ──
-local function show_tooltip(text)
-  if r.ImGui_IsItemHovered(ctx) then
-    r.ImGui_BeginTooltip(ctx)
-    r.ImGui_PushTextWrapPos(ctx, r.ImGui_GetFontSize(ctx) * 35.0)
-    r.ImGui_Text(ctx, text)
-    r.ImGui_PopTextWrapPos(ctx)
-    r.ImGui_EndTooltip(ctx)
-  end
-end
-
-local function section_header(label)
-  if r.ImGui_SeparatorText then
-    r.ImGui_SeparatorText(ctx, label)
-  else
-    r.ImGui_Text(ctx, label)
-    r.ImGui_Separator(ctx)
-  end
-end
-
-local function labeled_slider(label, value, min, max, format, tooltip)
-  r.ImGui_Text(ctx, label)
-  r.ImGui_SetNextItemWidth(ctx, -1)
-  local changed, new_value = r.ImGui_SliderDouble(ctx, '##' .. label, value, min, max, format)
-  if changed then value = new_value end
-  if tooltip then show_tooltip(tooltip) end
-  return value
-end
-
----------------------------------------------------------------------
--- Interactive curve canvas (QikWhoosh-style drag handles)
----------------------------------------------------------------------
-
-local viz_h = 190
-local peak_dragging, rise_dragging, fall_dragging = false, false, false
-local rise_start_mx, rise_start_val = 0, 0
-local fall_start_mx, fall_start_val = 0, 0
-
-local function curve_dirty()
-  state.curve_dirty = true
-end
-
-local function draw_curve()
+-- Live peak bar for a track, -60..+6 dB, 40 dB/s fall.
+local function level_bar(tr, w)
+  local pk = math.max(r.Track_GetPeakInfo(tr, 0), r.Track_GetPeakInfo(tr, 1))
+  local db = pk > 1e-5 and 20 * math.log(pk, 10) or -100
+  db = math.max(db, (levels[tr] or -100) - 40 * r.ImGui_GetDeltaTime(ctx))
+  levels[tr] = db
+  local h = r.ImGui_GetTextLineHeight(ctx)
+  local x, y = r.ImGui_GetCursorScreenPos(ctx)
   local dl = r.ImGui_GetWindowDrawList(ctx)
-  local W = r.ImGui_GetContentRegionAvail(ctx)
-  local H = viz_h
-
-  r.ImGui_InvisibleButton(ctx, '##curve', W, H)
-  local cx, cy = r.ImGui_GetItemRectMin(ctx)
-  local mx, my = r.ImGui_GetMousePos(ctx)
-  local mouse_down = r.ImGui_IsMouseDown(ctx, 0)
-  local clicked = r.ImGui_IsMouseClicked(ctx, 0)
-
-  r.ImGui_DrawList_AddRectFilled(dl, cx, cy, cx + W, cy + H, 0x000000FF, 4)
-  r.ImGui_DrawList_AddRect(dl, cx, cy, cx + W, cy + H, theme.Border, 4)
-
-  local x0, x1 = cx + 14, cx + W - 14
-  local mid = cy + H * 0.5
-  local half = H * 0.5 - 16
-  local function tx(t) return x0 + (x1 - x0) * t end
-
-  local ps = math.max(0, state.peak_pos - state.hold * 0.5)
-  local pe = math.min(1, state.peak_pos + state.hold * 0.5)
-
-  -- ── filled silhouette (top edge = envelope, mirrored bottom) ──
-  r.ImGui_DrawList_PushClipRect(dl, cx, cy, cx + W, cy + H, true)
-  local N = 64
-  local fill_col = 0x4488CC38
-  local line_col = 0x4488CCCC
-  local top, bot = {}, {}
-  for i = 0, N do
-    local t = i / N
-    local v = env_shape(t, state.peak_pos, state.hold, state.rise, state.fall)
-    top[#top + 1] = tx(t); top[#top + 1] = mid - half * v
-    bot[#bot + 1] = tx(t); bot[#bot + 1] = mid + half * v
-  end
-  for i = 1, N do
-    local ax, ay, ab = top[i*2-1], top[i*2], bot[i*2]
-    local bx, by, bb = top[i*2+1], top[i*2+2], bot[i*2+2]
-    r.ImGui_DrawList_AddTriangleFilled(dl, ax, ay, ax, ab, bx, by, fill_col)
-    r.ImGui_DrawList_AddTriangleFilled(dl, ax, ab, bx, bb, bx, by, fill_col)
-  end
-  r.ImGui_DrawList_AddPolyline(dl, r.new_array(top), line_col, 0, 2.0)
-  r.ImGui_DrawList_AddPolyline(dl, r.new_array(bot), line_col, 0, 2.0)
-  r.ImGui_DrawList_PopClipRect(dl)
-
-  -- ── peak dot (drag: position + level) ──
-  local pk_lvl = (state.peak_db - (-24)) / 24 -- -24 dB -> 0, 0 dB -> 1
-  local dot_x, dot_y = tx(state.peak_pos), mid - half * pk_lvl
-  r.ImGui_DrawList_AddCircleFilled(dl, dot_x, dot_y, 8, 0x2D6D8CFF)
-  r.ImGui_DrawList_AddCircle(dl, dot_x, dot_y, 10, 0x2D6D8C88, 0, 1.5)
-  if clicked and math.abs(mx - dot_x) < 12 and math.abs(my - dot_y) < 12 then
-    peak_dragging = true
-  end
-  if peak_dragging and mouse_down then
-    state.peak_pos = math.max(0, math.min(1, (mx - x0) / (x1 - x0)))
-    local lvl = math.max(0, math.min(1, (mid - my) / half))
-    state.peak_db = -24 + lvl * 24
-    curve_dirty()
-  end
-  if not mouse_down then peak_dragging = false end
-  if (math.abs(mx - dot_x) < 12 and math.abs(my - dot_y) < 12) or peak_dragging then
-    show_tooltip("Whoosh peak — drag to set position and level.\n" ..
-      string.format("pos %.2f  level %.1f dB", state.peak_pos, state.peak_db))
-  end
-
-  -- ── rise / fall tension triangles (drag horizontally) ──
-  local tri_s = 6
-  local function tri(x, col)
-    r.ImGui_DrawList_AddTriangleFilled(dl, x, mid - tri_s, x - tri_s, mid, x, mid + tri_s, col)
-  end
-  local rise_x, fall_x = tx(ps), tx(pe)
-  tri(rise_x, 0x2D6D8CFF)
-  tri(fall_x, 0x33A07CFF)
-  if clicked and math.abs(my - mid) < 10 then
-    if math.abs(mx - rise_x) < 10 then
-      rise_dragging, rise_start_mx, rise_start_val = true, mx, state.rise
-    elseif math.abs(mx - fall_x) < 10 then
-      fall_dragging, fall_start_mx, fall_start_val = true, mx, state.fall
-    end
-  end
-  if rise_dragging and mouse_down then
-    state.rise = math.max(-1, math.min(1, rise_start_val + (mx - rise_start_mx) / 80))
-    curve_dirty()
-  end
-  if fall_dragging and mouse_down then
-    state.fall = math.max(-1, math.min(1, fall_start_val + (mx - fall_start_mx) / 80))
-    curve_dirty()
-  end
-  if not mouse_down then rise_dragging, fall_dragging = false, false end
-  if math.abs(mx - rise_x) < 10 and math.abs(my - mid) < 10 then
-    show_tooltip("Rise tension — drag right to slow the build-up")
-  elseif math.abs(mx - fall_x) < 10 and math.abs(my - mid) < 10 then
-    show_tooltip("Fall tension — drag right to slow the tail")
-  end
-
-  -- ── hover readout ──
-  if mx >= x0 and mx <= x1 and my >= cy and my <= cy + H
-     and not (peak_dragging or rise_dragging or fall_dragging) then
-    local t = (mx - x0) / (x1 - x0)
-    local v = env_shape(t, state.peak_pos, state.hold, state.rise, state.fall)
-    local db = state.floor_db + v * (state.peak_db - state.floor_db) -- same mapping as the Brain
-    r.ImGui_DrawList_AddLine(dl, mx, cy, mx, cy + H, 0xFFFFFF88, 1.0)
-    r.ImGui_DrawList_AddText(dl, mx + 8, cy + 6, 0xCCCCCCFF,
-      string.format("t %.2f   %.1f dB", t, math.max(state.floor_db, math.min(state.peak_db, db))))
-  end
+  r.ImGui_DrawList_AddRectFilled(dl, x, y, x + w, y + h, C.FrameBg, 0)
+  local col = db > 0 and C.Clip or (db > -6 and C.Warn or C.Accent)
+  local fill = clamp((db + 60) / 66, 0, 1) * w
+  if fill > 0 then r.ImGui_DrawList_AddRectFilled(dl, x, y, x + fill, y + h, col, 0) end
+  r.ImGui_Dummy(ctx, w, h)
 end
 
----------------------------------------------------------------------
--- Panels
----------------------------------------------------------------------
-
-local LEFT_W, GEN_W = 250, 260
-local CENTER_MIN_W = 380
-
-local function panel_identity()
-  r.ImGui_Text(ctx, "ReaBlender")
-  if r.ImGui_IsItemHovered(ctx) then
-    show_tooltip("Multiband LR4 splitting rig + granular whoosh engine.\n" ..
-      "Ingredients live on the bucket tracks; the whoosh is generated per bucket.")
-  end
-  r.ImGui_TextDisabled(ctx, "Sound / Dev / Ed suite")
-  r.ImGui_Separator(ctx)
-
-  section_header("Status")
-  local err = state.status_msg:find("Error") ~= nil
-  r.ImGui_TextColored(ctx, err and 0xE06060FF or 0x8CD08CFF, state.status_msg)
-
-  section_header("Buckets")
-  local bks = r.ValidatePtr2(0, parent, "MediaTrack*") and rig_buckets(parent) or {}
-  for mode = 0, 3 do
-    local b = BANDS[mode + 1]
-    r.ImGui_TextColored(ctx, b.ui, "■")
-    r.ImGui_SameLine(ctx)
-    local tr = bks[mode]
-    if tr then
-      local n = r.CountTrackMediaItems(tr)
-      r.ImGui_Text(ctx, string.format("%s  %d item%s", b.name, n, n == 1 and "" or "s"))
-    else
-      r.ImGui_TextDisabled(ctx, b.name .. "  (missing)")
-    end
-    r.ImGui_SameLine(ctx)
-    if r.ImGui_SmallButton(ctx, "Add##" .. mode) then move_selection_to_bucket(mode) end
-    if r.ImGui_IsItemHovered(ctx) then
-      show_tooltip("Move the selected media items into " .. b.name)
-    end
-  end
-
-  if r.ImGui_Button(ctx, "Sync Rig", -1, 0) then sync_rig() end
-  if r.ImGui_IsItemHovered(ctx) then
-    show_tooltip("Re-apply crossovers + whoosh curve to every band filter.\n" ..
-      "Fixes a rig whose FX were renamed, reordered or edited by hand.")
-  end
-
-  local _, autosync = r.ImGui_Checkbox(ctx, "Live-update crossovers", state.auto_sync)
-  state.auto_sync = autosync
-  show_tooltip("When on, moving a crossover slider updates the band\n" ..
-    "filters immediately. When off, use Sync Rig to apply.")
+-- small M / S toggle button
+local function toggle_btn(label, on, on_col)
+  if on then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), on_col) end
+  local clicked = r.ImGui_Button(ctx, label, L.ms_w, 0)
+  if on then r.ImGui_PopStyleColor(ctx) end
+  return clicked
 end
 
-local function panel_presets()
-  section_header("Presets")
-  for slot = 1, MAX_PRESETS do
-    local id = tostring(slot)
-    if r.ImGui_Button(ctx, id .. "##load" .. id, 26, 0) then load_preset(slot) end
-    if r.ImGui_IsItemHovered(ctx) then
-      show_tooltip(has_preset(slot) and ("Load preset " .. id) or ("Slot " .. id .. " is empty"))
-    end
-    if slot < MAX_PRESETS then r.ImGui_SameLine(ctx) end
+local function mute_solo(tr, id)
+  r.ImGui_TableSetColumnIndex(ctx, 4)
+  if toggle_btn("M##m" .. id, r.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0, C.Warn) then
+    r.SetMediaTrackInfo_Value(tr, "B_MUTE", r.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0 and 0 or 1)
   end
-  for slot = 1, MAX_PRESETS do
-    if r.ImGui_SmallButton(ctx, "s" .. slot .. "##save" .. slot) then save_preset(slot) end
-    if r.ImGui_IsItemHovered(ctx) then show_tooltip("Save current settings to preset " .. slot) end
-    if slot < MAX_PRESETS then r.ImGui_SameLine(ctx) end
+  r.ImGui_TableSetColumnIndex(ctx, 5)
+  if toggle_btn("S##s" .. id, r.GetMediaTrackInfo_Value(tr, "I_SOLO") > 0, C.ButtonActive) then
+    r.SetMediaTrackInfo_Value(tr, "I_SOLO", r.GetMediaTrackInfo_Value(tr, "I_SOLO") > 0 and 0 or 2)
   end
 end
 
 local function panel_crossovers()
-  local changed = false
-  local v
-  v = labeled_slider("Sub / Low-Mid", state.f1, F_MIN[1], F_MAX[1], "%.0f Hz",
-    "Crossover between the Sub and Low-Mid buckets")
-  if v ~= state.f1 then state.f1, changed = v, true end
-  v = labeled_slider("Low-Mid / High-Mid", state.f2, F_MIN[2], F_MAX[2], "%.0f Hz",
-    "Crossover between the Low-Mid and High-Mid buckets")
-  if v ~= state.f2 then state.f2, changed = v, true end
-  v = labeled_slider("High-Mid / Air", state.f3, F_MIN[3], F_MAX[3], "%.0f Hz",
-    "Crossover between the High-Mid and Air buckets")
-  if v ~= state.f3 then state.f3, changed = v, true end
+  r.ImGui_SeparatorText(ctx, "Crossovers")
+  if #xf == 0 then r.ImGui_TextDisabled(ctx, "No crossovers.") return end
+  local avail = r.ImGui_GetContentRegionAvail(ctx)
+  local lbl_w = 150
+  local sw = (avail - lbl_w - L.gutter * 2) / 2
+  for k = 1, #xf do
+    local lo, hi = xf[k - 1] or 20, xf[k + 1] or 20000
+    local a, b = rig.bands[k], rig.bands[k + 1]
+    r.ImGui_AlignTextToFramePadding(ctx)
+    r.ImGui_Text(ctx, (a and track_name(a.tr) or "?") .. " | " .. (b and track_name(b.tr) or "?"))
+    r.ImGui_SameLine(ctx, lbl_w + 10)
+    r.ImGui_SetNextItemWidth(ctx, sw)
+    local chf, vf = r.ImGui_SliderDouble(ctx, "##xf" .. k, xf[k], 20, 20000, "%.0f Hz", r.ImGui_SliderFlags_Logarithmic())
+    if r.ImGui_IsItemClicked(ctx, 1) then xf[k] = clamp(DEF_XF[k] or 1000, lo, hi); chf = false; save_xover(); sync(rig) end
+    if chf then xf[k] = clamp(vf, lo, hi); save_xover(); sync(rig) end
+    r.ImGui_SameLine(ctx)
+    r.ImGui_SetNextItemWidth(ctx, sw)
+    local chw, vw = r.ImGui_SliderDouble(ctx, "##xw" .. k, xw[k] * 100, 0, 100, "Overlap %.0f%%")
+    if r.ImGui_IsItemClicked(ctx, 1) then xw[k] = 0; chw = false; save_xover(); sync(rig) end
+    if chw then xw[k] = vw / 100; save_xover(); sync(rig) end
+  end
+end
 
-  -- keep the crossovers ordered no matter how they were dragged
-  state.f2 = math.max(state.f2, state.f1)
-  state.f3 = math.max(state.f3, state.f2)
+-- Filter response: per-band magnitude (RBJ 2nd-order sections, two cascaded per
+-- edge, same maths as ReaBlenderFilter.jsfx). Static view of the settings, not audio.
+local RESP_COLS = { 0x59BFFFFF, 0x5CD68AFF, 0xE0C050FF, 0xE08A50FF, 0xD65C8AFF, 0xA070E0FF }
+local DB_TOP, DB_BOT = 12, -48
 
-  if changed then
-    if state.auto_sync then
-      apply_crossovers()
-      state.status_msg = string.format("Crossovers applied — %.0f / %.0f / %.0f Hz",
-        state.f1, state.f2, state.f3)
-    else
-      state.status_msg = "Crossovers staged — press Sync Rig to apply"
+local function edge_db(f, f0, q, is_lp, sr)
+  f0 = clamp(f0, 20, sr * 0.45)
+  local w0, w = 2 * math.pi * f0 / sr, 2 * math.pi * f / sr
+  local cw, al = math.cos(w0), math.sin(w0) / (2 * q)
+  local b0 = (is_lp and (1 - cw) or (1 + cw)) * 0.5
+  local b1 = is_lp and (1 - cw) or -(1 + cw)
+  local a0, a1, a2 = 1 + al, -2 * cw, 1 - al
+  local c1, c2 = math.cos(w), math.cos(2 * w)
+  local nb = b0 * b0 * 2 + b1 * b1 + 2 * (2 * b0 * b1) * c1 + 2 * b0 * b0 * c2
+  local na = a0 * a0 + a1 * a1 + a2 * a2 + 2 * (a0 * a1 + a1 * a2) * c1 + 2 * a0 * a2 * c2
+  return 20 * math.log(nb / na, 10) -- 10*log10(nb/na) per section, two cascaded sections
+end
+
+local function panel_response()
+  r.ImGui_SeparatorText(ctx, "Filter Response")
+  local w = r.ImGui_GetContentRegionAvail(ctx)
+  local h = L.resp_h
+  local x0, y0 = r.ImGui_GetCursorScreenPos(ctx)
+  r.ImGui_Dummy(ctx, w, h)
+  local dl = r.ImGui_GetWindowDrawList(ctx)
+  r.ImGui_DrawList_AddRectFilled(dl, x0, y0, x0 + w, y0 + h, C.FrameBg, 0)
+  local lmin, lmax = math.log(20, 10), math.log(20000, 10)
+  local function fx_x(f) return x0 + (math.log(f, 10) - lmin) / (lmax - lmin) * w end
+  local function db_y(db) return y0 + (DB_TOP - clamp(db, DB_BOT, DB_TOP)) / (DB_TOP - DB_BOT) * h end
+  for _, f in ipairs({ 100, 1000, 10000 }) do
+    r.ImGui_DrawList_AddLine(dl, fx_x(f), y0, fx_x(f), y0 + h, 0xFFFFFF14)
+    r.ImGui_DrawList_AddText(dl, fx_x(f) + 3, y0 + h - 14, C.TextDim, f >= 1000 and string.format("%dk", f // 1000) or tostring(f))
+  end
+  for _, db in ipairs({ 0, -12, -24, -36 }) do
+    r.ImGui_DrawList_AddLine(dl, x0, db_y(db), x0 + w, db_y(db), 0xFFFFFF14)
+    r.ImGui_DrawList_AddText(dl, x0 + 3, db_y(db) - 14, C.TextDim, tostring(db))
+  end
+  local sr = r.GetSetProjectInfo(0, "PROJECT_SRATE", 0, false)
+  if sr < 8000 then sr = 48000 end
+  local n, steps = #rig.bands, 160
+  for k = 1, #xf do
+    r.ImGui_DrawList_AddLine(dl, fx_x(xf[k]), y0, fx_x(xf[k]), y0 + h, 0xFFFFFF40)
+  end
+  for i, b in ipairs(rig.bands) do
+    local fx = find_fx(b.tr)
+    local gain = fx >= 0 and r.TrackFX_GetParam(b.tr, fx, P_GAIN) or 0
+    local hp = i > 1 and lo_edge(i - 1)
+    local lp = i < n and hi_edge(i)
+    local px, py
+    for s = 0, steps do
+      local f = 10 ^ (lmin + (lmax - lmin) * s / steps)
+      local db = gain
+      if hp then db = db + edge_db(f, hp, Q, false, sr) end
+      if lp then db = db + edge_db(f, lp, Q, true, sr) end
+      local x, y = fx_x(f), db_y(db)
+      if px then r.ImGui_DrawList_AddLine(dl, px, py, x, y, RESP_COLS[(i - 1) % #RESP_COLS + 1], 2) end
+      px, py = x, y
     end
   end
 end
 
-local function panel_grain_controls()
-  section_header("Granular Engine")
-  state.grain_size = labeled_slider("Grain size", state.grain_size, 0.05, 0.5, "%.2f s",
-    "Length of each grain. Pitch shifts stretch/shrink grains via D_PLAYRATE\n" ..
-    "so source slices stay aligned (item_len = grain_s / rate).")
-  state.density = labeled_slider("Density", state.density, 0, 100, "%.0f %%",
-    "Grain overlap. 0% = 15% overlap (guaranteed crossfade), 100% = 75%.")
-  state.grain_pitch_rand = labeled_slider("Pitch random", state.grain_pitch_rand, 0, 100, "%.0f %%",
-    "Random playback-rate spread per grain (keeps slice alignment).")
-  state.grain_vol_rand = labeled_slider("Level random", state.grain_vol_rand, 0, 100, "%.0f %%",
-    "Random per-grain level spread around the envelope value.")
-
-  r.ImGui_Text(ctx, "Sampling direction")
-  for i, name in ipairs(PLAYBACK_MODES) do
-    if state.playback_mode == i - 1 then
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_CheckMark(), theme.SliderGrab)
-    end
-    if r.ImGui_RadioButton(ctx, name .. (i < #PLAYBACK_MODES and "##pm" or ""), state.playback_mode == i - 1) then
-      state.playback_mode = i - 1
-    end
-    if state.playback_mode == i - 1 then r.ImGui_PopStyleColor(ctx, 1) end
-    if i < #PLAYBACK_MODES then r.ImGui_SameLine(ctx) end
+local function band_row(bi, b)
+  local nb = #rig.bands
+  r.ImGui_TableNextRow(ctx)
+  r.ImGui_TableSetColumnIndex(ctx, 0)
+  if r.ImGui_Selectable(ctx, track_name(b.tr) .. "##band" .. bi, r.IsTrackSelected(b.tr)) then r.SetOnlyTrackSelected(b.tr) end
+  if r.ImGui_BeginPopupContextItem(ctx) then
+    if r.ImGui_MenuItem(ctx, "Rename...") then rename.tr, rename.buf, rename.open = b.tr, track_name(b.tr), true end
+    if r.ImGui_MenuItem(ctx, "Move up", nil, false, bi > 1) then todo = function() move_band(bi, -1) end end
+    if r.ImGui_MenuItem(ctx, "Move down", nil, false, bi < nb) then todo = function() move_band(bi, 1) end end
+    if r.ImGui_MenuItem(ctx, "Delete band", nil, false, nb > MIN_BANDS) then todo = function() delete_band(bi) end end
+    r.ImGui_EndPopup(ctx)
   end
-  show_tooltip("How grains read through the source: Forward sweeps start→end,\n" ..
-    "Reverse end→start, Ping-Pong bounces, Random jumps.")
 
-  state.doppler_depth = labeled_slider("Doppler depth", state.doppler_depth, 0, 1, "%.2f",
-    "Pan trajectory strength: source passes L → R through the whoosh peak.\n" ..
-    "Baked into generated grains; live in Live mode via the Brain.")
+  r.ImGui_TableSetColumnIndex(ctx, 1)
+  local nk = #b.buckets
+  r.ImGui_BeginDisabled(ctx, nk == 0)
+  if r.ImGui_Button(ctx, "-##km" .. bi, L.ms_w, 0) then todo = function() delete_bucket(bi) end end
+  r.ImGui_EndDisabled(ctx)
+  r.ImGui_SameLine(ctx, 0, 4)
+  r.ImGui_AlignTextToFramePadding(ctx)
+  r.ImGui_Text(ctx, tostring(nk))
+  r.ImGui_SameLine(ctx, 0, 4)
+  if r.ImGui_Button(ctx, "+##kp" .. bi, L.ms_w, 0) then todo = function() add_bucket(bi) end end
+
+  r.ImGui_TableSetColumnIndex(ctx, 2)
+  level_bar(b.tr, L.level_w)
+
+  r.ImGui_TableSetColumnIndex(ctx, 3)
+  local fx = find_fx(b.tr)
+  if fx >= 0 then
+    r.ImGui_SetNextItemWidth(ctx, -1)
+    local ch, v = r.ImGui_SliderDouble(ctx, "##gain" .. bi, r.TrackFX_GetParam(b.tr, fx, P_GAIN), -24, 24, "%.1f dB")
+    if r.ImGui_IsItemClicked(ctx, 1) then r.TrackFX_SetParam(b.tr, fx, P_GAIN, 0) end
+    if ch then r.TrackFX_SetParam(b.tr, fx, P_GAIN, v) end
+  end
+  mute_solo(b.tr, "b" .. bi)
 end
 
-local function panel_generation()
-  section_header("Playback")
-  if r.ImGui_RadioButton(ctx, "Auto-Whoosh (time selection)", not state.live) then
-    if state.live then stop_live() end
+local function panel_tree()
+  r.ImGui_SeparatorText(ctx, "Tracks")
+  local h = -(L.footer_h)
+  if r.ImGui_BeginChild(ctx, "tree", 0, h, r.ImGui_ChildFlags_Border and r.ImGui_ChildFlags_Border() or 1) then
+    if #rig.bands == 0 then
+      r.ImGui_TextDisabled(ctx, "Rig has no bands. Select the parent track and relaunch.")
+    elseif r.ImGui_BeginTable(ctx, "tree_t", 6, r.ImGui_TableFlags_RowBg()) then
+      local fixed = r.ImGui_TableColumnFlags_WidthFixed()
+      r.ImGui_TableSetupColumn(ctx, "Track", r.ImGui_TableColumnFlags_WidthStretch())
+      r.ImGui_TableSetupColumn(ctx, "Buckets", fixed, L.ms_w * 2 + 30)
+      r.ImGui_TableSetupColumn(ctx, "Level", fixed, L.level_w)
+      r.ImGui_TableSetupColumn(ctx, "Gain", fixed, L.gain_w)
+      r.ImGui_TableSetupColumn(ctx, "M", fixed, L.ms_w)
+      r.ImGui_TableSetupColumn(ctx, "S", fixed, L.ms_w)
+      r.ImGui_TableHeadersRow(ctx)
+      for bi, b in ipairs(rig.bands) do band_row(bi, b) end
+      r.ImGui_EndTable(ctx)
+    end
+    r.ImGui_EndChild(ctx)
   end
-  show_tooltip("Generate the whoosh onto each bucket's [Grains] track with\n" ..
-    "the envelope and doppler baked in.")
-  if r.ImGui_RadioButton(ctx, "Live Performance", state.live) then
-    if not state.live then arm_live() end
+end
+
+local function panel_vis()
+  r.ImGui_SeparatorText(ctx, "Visualizer (added last on the parent track)")
+  local fx = find_vis()
+  if fx >= 0 then
+    local _, nm = r.TrackFX_GetFXName(parent, fx, "")
+    r.ImGui_AlignTextToFramePadding(ctx)
+    r.ImGui_Text(ctx, nm)
+    r.ImGui_SameLine(ctx)
+    if r.ImGui_Button(ctx, "Open") then r.TrackFX_Show(parent, fx, 3) end
+    r.ImGui_SameLine(ctx)
+    if r.ImGui_Button(ctx, "Remove") then todo = remove_vis end
+    return
   end
-  show_tooltip("Loop the time selection; the playhead drives the Brain's\n" ..
-    "master envelope + doppler in real time (gmem -> Visualizer).")
+  if not fx_list then load_fx_list() end
+  if #fx_list == 0 then r.ImGui_TextDisabled(ctx, "Plugin list needs REAPER 7+.") return end
+  local btn_w = 120
+  r.ImGui_SetNextItemWidth(ctx, r.ImGui_GetContentRegionAvail(ctx) - btn_w - L.gutter)
+  if r.ImGui_BeginCombo(ctx, "##vis", vis_pick ~= "" and vis_pick or "Pick a plugin...") then
+    local _, f = r.ImGui_InputTextWithHint(ctx, "##visf", "filter", vis_filter)
+    vis_filter = f
+    local needle, shown = vis_filter:lower(), 0
+    for _, name in ipairs(fx_list) do
+      if shown < 200 and name:lower():find(needle, 1, true) then
+        shown = shown + 1
+        if r.ImGui_Selectable(ctx, name, name == vis_pick) then
+          vis_pick = name
+          r.SetExtState(SECTION, "vis_pick", name, true)
+        end
+      end
+    end
+    r.ImGui_EndCombo(ctx)
+  end
+  r.ImGui_SameLine(ctx)
+  r.ImGui_BeginDisabled(ctx, vis_pick == "")
+  if r.ImGui_Button(ctx, "Add to parent", btn_w, 0) then todo = add_vis end
+  r.ImGui_EndDisabled(ctx)
+end
 
-  r.ImGui_Spacing(ctx)
-  state.playhead = labeled_slider("Playhead", state.playhead, 0, 1, "%.2f",
-    state.live and "Virtual playhead — follows the looping transport (stop to scrub manually)"
-                or "Brain playhead (used when Live Performance is on)")
-  state.hold = labeled_slider("Envelope hold", state.hold, 0, 0.5, "%.2f",
-    "Flat time around the whoosh peak (also mirrored in the canvas)")
+local function panel_rename()
+  if rename.open then r.ImGui_OpenPopup(ctx, "Rename track##rb"); rename.open = false end
+  if r.ImGui_BeginPopupModal(ctx, "Rename track##rb", true, r.ImGui_WindowFlags_AlwaysAutoResize()) then
+    if r.ImGui_IsWindowAppearing(ctx) then r.ImGui_SetKeyboardFocusHere(ctx) end
+    local enter, buf = r.ImGui_InputText(ctx, "##rn", rename.buf, r.ImGui_InputTextFlags_EnterReturnsTrue())
+    rename.buf = buf
+    local ok = r.ImGui_Button(ctx, "OK", 80, 0) or enter
+    r.ImGui_SameLine(ctx)
+    local cancel = r.ImGui_Button(ctx, "Cancel", 80, 0)
+    if ok and valid(rename.tr) then r.GetSetMediaTrackInfo_String(rename.tr, "P_NAME", rename.buf, true) end
+    if ok or cancel then r.ImGui_CloseCurrentPopup(ctx) end
+    r.ImGui_EndPopup(ctx)
+  end
+end
 
-  r.ImGui_Spacing(ctx)
-  section_header("Generate")
-  if r.ImGui_Button(ctx, "Generate Whoosh", -1, 0) then generate_whoosh() end
-  show_tooltip("Scatter grains from every bucket's ingredients onto its [Grains]\n" ..
-    "track, with envelope + doppler baked per grain, then glue.")
-  if r.ImGui_Button(ctx, "Clear Grains", -1, 0) then clear_grains() end
-  show_tooltip("Delete every [Grains] track under the rig.")
+local function panel_close()
+  if close_ask then r.ImGui_OpenPopup(ctx, "Close ReaBlender##rb"); close_ask = false end
+  if r.ImGui_BeginPopupModal(ctx, "Close ReaBlender##rb", nil, r.ImGui_WindowFlags_AlwaysAutoResize()) then
+    r.ImGui_Text(ctx, "Keep the rig for later, or tear it down?")
+    if r.ImGui_Button(ctx, "Close (keep rig)", 140, 0) then quit = true; r.ImGui_CloseCurrentPopup(ctx) end
+    r.ImGui_SameLine(ctx)
+    if r.ImGui_Button(ctx, "Tear Down Rig", 140, 0) then todo = tear_down; r.ImGui_CloseCurrentPopup(ctx) end
+    r.ImGui_SameLine(ctx)
+    if r.ImGui_Button(ctx, "Cancel", 80, 0) or r.ImGui_IsKeyPressed(ctx, r.ImGui_Key_Escape()) then
+      r.ImGui_CloseCurrentPopup(ctx)
+    end
+    r.ImGui_EndPopup(ctx)
+  end
+end
 
-  r.ImGui_Spacing(ctx)
-  section_header("Render Stems")
-  if r.ImGui_Button(ctx, "Render Stem (Stereo)", -1, 0) then render_stem(false) end
-  show_tooltip("Render the rig parent through all FX over the time selection\n" ..
-    "(or the whole project if none) as a stereo WAV.")
-  if r.ImGui_Button(ctx, "Render Stem (Mono)", -1, 0) then render_stem(true) end
-  show_tooltip("Same, downmixed to mono.")
+local function panel_header()
+  r.ImGui_AlignTextToFramePadding(ctx)
+  r.ImGui_Text(ctx, "Rig: " .. track_name(parent))
+  r.ImGui_SameLine(ctx)
+  r.ImGui_TextDisabled(ctx, string.format("(%d / %d bands)", #rig.bands, MAX_BANDS))
+  local bw = 100
+  r.ImGui_SameLine(ctx, r.ImGui_GetWindowWidth(ctx) - bw * 3 - L.gutter * 2 - 12)
+  r.ImGui_BeginDisabled(ctx, #rig.bands >= MAX_BANDS)
+  if r.ImGui_Button(ctx, "Add Band", bw, 0) then todo = add_band end
+  r.ImGui_EndDisabled(ctx)
+  r.ImGui_SameLine(ctx)
+  if r.ImGui_Button(ctx, "Re-sync", bw, 0) then last_sig = nil end
+  r.ImGui_SameLine(ctx)
+  if r.ImGui_Button(ctx, "Tear Down", bw, 0) then todo = tear_down end
 end
 
 ---------------------------------------------------------------------
--- Main loop
+-- Startup + loop
 ---------------------------------------------------------------------
 
-function loop()
-  -- cached parent handle may go stale (delete/undo) — validate before use
-  if not r.ValidatePtr2(0, parent, "MediaTrack*") then
-    msg("ReaBlender rig track was deleted — closing the window.")
-    save_settings()
-    if r.ImGui_DestroyContext then
-      r.defer(function() r.ImGui_DestroyContext(ctx) end)
-    end
+local function find_parent_by_guid()
+  for i = 0, r.CountTracks(0) - 1 do
+    local tr = r.GetTrack(0, i)
+    if r.GetTrackGUID(tr) == parent_guid then return tr end
+  end
+end
+
+local function init_parent()
+  local sel = r.GetSelectedTrack(0, 0)
+  if not sel then
+    r.ShowMessageBox("Select a track first. It becomes the rig parent.", "ReaBlender", 0)
+    return false
+  end
+  local t = sel
+  while t do -- selected track, or any track inside an existing rig
+    if get_ext(t, EXT_PARENT) == "1" then parent = t return true end
+    t = r.GetParentTrack(t)
+  end
+  return create_rig(sel)
+end
+
+if not init_parent() then return end
+parent_guid = r.GetTrackGUID(parent)
+
+local function loop()
+  if not valid(parent) then parent = find_parent_by_guid() end
+  if not parent then
+    r.ShowMessageBox("The rig parent track was deleted.", "ReaBlender", 0)
     return
   end
 
-  -- live mode: keep the Brain's playhead tracking the transport
-  if state.live then
-    local ph = current_playhead()
-    local fx = find_fx(parent, BRAIN_CANDIDATES)
-    if fx >= 0 then
-      local v = r.TrackFX_GetParam(parent, fx, BRAIN_IDX.playhead)
-      if math.abs(v - ph) > 0.0005 then r.TrackFX_SetParam(parent, fx, BRAIN_IDX.playhead, ph) end
-    end
+  rig = scan(parent)
+  local sig = sig_of(rig)
+  if sig ~= last_sig then -- structure changed (also covers undo/redo): repair + re-link
+    last_sig = sig
+    status = ""
+    load_xover(#rig.bands)
+    if #rig.bands > 0 then sync(rig) end
   end
 
-  -- push curve changes to the Brain (native slider values)
-  if state.curve_dirty then
-    apply_brain_curve()
-    state.curve_dirty = false
-  end
-
-  r.ImGui_SetNextWindowSize(ctx, 1240, 520, r.ImGui_Cond_FirstUseEver())
   push_theme()
-  local win_flags = r.ImGui_WindowFlags_NoCollapse() | r.ImGui_WindowFlags_HorizontalScrollbar()
-  local vis, open = r.ImGui_Begin(ctx, "ReaBlender v1.0.0", true, win_flags)
-
+  r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
+  r.ImGui_SetNextWindowSizeConstraints(ctx, 520, 420, 4000, 4000)
+  local vis, o = r.ImGui_Begin(ctx, "ReaBlender v1.0.0", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
-    local avail_w, avail_h = r.ImGui_GetContentRegionAvail(ctx)
-    local center_w = math.max(CENTER_MIN_W, avail_w - LEFT_W - GEN_W - 16)
-
-    -- LEFT: identity / status / buckets / presets
-    if r.ImGui_BeginChild(ctx, '##col_left', LEFT_W, avail_h, 1) then
-      panel_identity()
-      r.ImGui_Separator(ctx)
-      panel_presets()
-      r.ImGui_EndChild(ctx)
-    end
-    r.ImGui_SameLine(ctx)
-
-    -- CENTER: curve canvas + crossovers + granular engine
-    if r.ImGui_BeginChild(ctx, '##col_center', center_w, avail_h, 1) then
-      -- band chips
-      for i, b in ipairs(BANDS) do
-        r.ImGui_TextColored(ctx, b.ui, "■ " .. b.name)
-        if i < #BANDS then r.ImGui_SameLine(ctx) end
-      end
-      r.ImGui_Spacing(ctx)
-      draw_curve()
-      r.ImGui_Separator(ctx)
-      panel_crossovers()
-      r.ImGui_Separator(ctx)
-      panel_grain_controls()
-      r.ImGui_EndChild(ctx)
-    end
-    r.ImGui_SameLine(ctx)
-
-    -- RIGHT: playback modes + generation + rendering
-    if r.ImGui_BeginChild(ctx, '##col_gen', -1, avail_h, 1) then
-      panel_generation()
-      r.ImGui_EndChild(ctx)
-    end
-
+    panel_header()
+    panel_crossovers()
+    panel_response()
+    panel_tree()
+    panel_vis()
+    if status ~= "" then r.ImGui_TextColored(ctx, C.Warn, status) end
+    panel_rename()
+    panel_close()
+    if not r.ImGui_IsAnyItemActive(ctx) and r.ImGui_IsWindowFocused(ctx)
+        and r.ImGui_IsKeyPressed(ctx, r.ImGui_Key_Escape()) then o = false end
     r.ImGui_End(ctx)
   end
   pop_theme()
 
-  -- only the close button ends the script; vis==false = hidden (e.g. docked tab)
-  if not open then
-    save_settings()
-    if r.ImGui_DestroyContext then
-      r.defer(function() r.ImGui_DestroyContext(ctx) end)
-    end
-    return
-  end
-  r.defer(loop)
+  if todo then local f = todo; todo = nil; f(); last_sig = nil end
+
+  if not o then close_ask = true end -- X / Esc: ask first, the window stays open
+  if not quit then r.defer(loop) end -- context is freed when the script ends
 end
 
----------------------------------------------------------------------
--- Main
----------------------------------------------------------------------
-
-local function main()
-  if not ensure_jsfx_files() then return end
-  load_settings() -- global defaults first; rig-specific P_EXT values override below
-
-  if r.CountSelectedTracks(0) ~= 1 then
-    msg("Select exactly one track: a source track to build the rig, " ..
-        "or a [ReaBlender] parent/bucket to open the control window.")
-    return
-  end
-
-  local tr = r.GetSelectedTrack(0, 0)
-  -- walk up the folder chain looking for the rig marker
-  local p = tr
-  while p and get_ext(p, EXT_PARENT) ~= "1" do
-    local up = r.GetParentTrack(p)
-    p = up
-  end
-
-  if p then
-    parent = p
-  else
-    parent = create_rig(tr)
-  end
-  if not parent then return end
-
-  state.f1 = tonumber(get_ext(parent, EXT_F1)) or state.f1
-  state.f2 = tonumber(get_ext(parent, EXT_F2)) or state.f2
-  state.f3 = tonumber(get_ext(parent, EXT_F3)) or state.f3
-  r.defer(loop)
-end
-
-main()
+r.defer(loop)

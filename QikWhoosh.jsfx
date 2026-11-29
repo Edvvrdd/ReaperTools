@@ -1,0 +1,98 @@
+desc:QikWhoosh Granulator
+//tags: granular whoosh sound design qikwhoosh
+//author: ReaperTools
+
+slider1:80<5,500,1>Grain Size (ms)
+slider2:40<1,200,1>Density (grains/s)
+slider3:50<0,100,1>Position Spread (%)
+slider4:0<0,12,0.1>Pitch Spread (+/- st)
+slider5:100<0,100,1>Mix (%)
+slider6:2<0.1,10,0.1>Buffer Length (s)
+slider7:0<-24,12,0.1>Gain (dB)
+
+in_pin:Left Input
+in_pin:Right Input
+out_pin:Left Output
+out_pin:Right Output
+
+// Light granulator for QikWhoosh. The input is written to a ring buffer; grains
+// read back from the recent past (Buffer Length), so it works on whatever is
+// playing through the track. Position Spread = how far back grains may start
+// (0 = right behind the playhead, 100 = anywhere in the buffer). Pitch Spread
+// = random +/- semitones per grain. ReaBlender/QikWhoosh.lua only drives
+// Volume and Pan envelopes on the parent track; this plugin has no envelopes.
+//
+// ponytail: no per-grain pan/volume jitter, no freeze; add if the plain
+// version sounds too static.
+
+@init
+
+MAXV = 64;                  // max simultaneous grains
+BUFN = ceil(srate * 10) + 8; // ring size = 10 s (max Buffer Length) per channel
+bufL = 0;
+bufR = BUFN;
+gv   = 2 * BUFN;            // grains: 6 words each [active, readpos, inc, age, len, unused]
+memset(gv, 0, MAXV * 6);
+wp = 0;
+acc = 0;
+
+function spawn() local(i, v, len, inc, dmin, dmax, d, rp, b) (
+  i = 0; v = -1;
+  while (i < MAXV && v < 0) (
+    gv[i * 6] == 0 ? v = i;
+    i += 1;
+  );
+  v >= 0 ? (
+    len  = max(32, floor(slider1 * 0.001 * srate));
+    inc  = 2 ^ ((rand(2) - 1) * slider4 / 12);
+    dmin = len * max(inc, 1) + 2;               // never read past the write head
+    dmax = max(dmin, min(floor(slider6 * srate), BUFN - 8));
+    d    = dmin + rand(1) * (slider3 * 0.01) * (dmax - dmin);
+    rp   = wp - d;
+    rp < 0 ? rp += BUFN;
+    b = gv + v * 6;
+    b[0] = 1; b[1] = rp; b[2] = inc; b[3] = 0; b[4] = len;
+  );
+);
+
+@slider
+
+gain  = 10 ^ (slider7 / 20);
+mixw  = slider5 * 0.01;
+// ~unity level: Hann grains overlap incoherently, so scale by 1/sqrt(overlap)
+norm  = 1.5 / sqrt(max(1, slider2 * slider1 * 0.001));
+
+@sample
+
+bufL[wp] = spl0;
+bufR[wp] = spl1;
+
+acc += slider2 / srate;
+while (acc >= 1) ( acc -= 1; spawn(); );
+
+wl = 0; wr = 0;
+i = 0;
+loop(MAXV,
+  b = gv + i * 6;
+  b[0] ? (
+    rp = b[1];
+    ip = floor(rp);
+    fr = rp - ip;
+    ip2 = ip + 1 >= BUFN ? 0 : ip + 1;
+    w = 0.5 - 0.5 * cos(2 * $pi * b[3] / b[4]);
+    wl += (bufL[ip] + (bufL[ip2] - bufL[ip]) * fr) * w;
+    wr += (bufR[ip] + (bufR[ip2] - bufR[ip]) * fr) * w;
+    rp += b[2];
+    rp >= BUFN ? rp -= BUFN;
+    b[1] = rp;
+    b[3] += 1;
+    b[3] >= b[4] ? b[0] = 0;
+  );
+  i += 1;
+);
+
+wp += 1;
+wp >= BUFN ? wp = 0;
+
+spl0 = (spl0 * (1 - mixw) + wl * norm * mixw) * gain;
+spl1 = (spl1 * (1 - mixw) + wr * norm * mixw) * gain;
