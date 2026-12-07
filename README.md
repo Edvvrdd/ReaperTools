@@ -1,4 +1,4 @@
-# Edvvrdd Reaper tools for Game audio
+# SoundDevEd
 
 REAPER scripts for game audio, installable via ReaPack.
 

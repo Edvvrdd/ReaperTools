@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="Edvvrdd Reaper tools for Game audio">
+<index version="1" name="SoundDevEd">
   <category name="Game Audio">
     <reapack name="ReaBlender.lua" type="script" desc="ReaBlender — multiband rig manager">
       <metadata>
