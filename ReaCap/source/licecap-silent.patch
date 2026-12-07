@@ -1,0 +1,521 @@
+--- a/licecap/licecap_ui.cpp	2026-12-06 18:38:33.622791800 -0500
++++ b/licecap/licecap_ui.cpp	2026-12-06 20:27:19.084823500 -0500
+@@ -181,6 +181,65 @@
+ char g_last_fn[2048];
+ WDL_String g_ini_file;
+ 
++#ifdef _WIN32
++#include <time.h>
++// ReaCap patch: licecap_rc.txt (next to licecap.ini) holds 3 lines: global hotkey VK code,
++// output folder, file extension. With it present, the hotkey toggles recording and files
++// are named <folder>\ReaCap_<timestamp>.<ext>, with no Save dialog.
++#define RC_HOTKEY_ID 9001
++extern int g_titlems;
++extern char g_title[4096];
++static bool g_rc_auto;
++static bool ReadRc(int *vk, char *dir, int dirsz, char *ext, int extsz, int *fps = NULL,
++  int *prefs = NULL, int *titlems = NULL, int *stopms = NULL, char *title = NULL, int titlesz = 0, char *prefix = NULL, int prefixsz = 0)
++{
++  WDL_String fn(g_ini_file.Get());
++  fn.SetLen((int)(WDL_get_filepart(fn.Get()) - fn.Get()));
++  fn.Append("licecap_rc.txt");
++  FILE *fp = fopen(fn.Get(), "rb");
++  if (!fp) return false;
++  char l1[32] = "", l2[2048] = "", l3[32] = "", l4[32] = "", l5[32] = "", l6[32] = "", l7[32] = "", l8[4096] = "", l9[256] = "";
++  char *ls[9] = { l1, l2, l3, l4, l5, l6, l7, l8, l9 };
++  int sz[9] = { sizeof(l1), sizeof(l2), sizeof(l3), sizeof(l4), sizeof(l5), sizeof(l6), sizeof(l7), sizeof(l8), sizeof(l9) };
++  for (int i = 0; i < 9; i++)
++  {
++    if (!fgets(ls[i], sz[i], fp)) break;
++    int l = (int)strlen(ls[i]);
++    while (l > 0 && (ls[i][l-1] == '\r' || ls[i][l-1] == '\n')) ls[i][--l] = 0;
++  }
++  fclose(fp);
++  *vk = atoi(l1);
++  lstrcpynA(dir, l2, dirsz);
++  lstrcpynA(ext, l3, extsz);
++  if (fps) *fps = atoi(l4);
++  if (prefs) *prefs = l5[0] ? atoi(l5) : -1;
++  if (titlems) *titlems = atoi(l6);
++  if (stopms) *stopms = atoi(l7);
++  if (title && titlesz > 0) lstrcpynA(title, l8, titlesz);
++  if (prefix && prefixsz > 0) lstrcpynA(prefix, l9, prefixsz);
++  return *vk > 0 && dir[0] && ext[0];
++}
++static bool AutoFilename(HWND hwndDlg, char *buf, int bufsz)
++{
++  int vk, fps = 0, prefs = -1, titlems = 0, stopms = 0;
++  char dir[1024], ext[16], title[4096] = "", prefix[256] = "";
++  if (!g_rc_auto || !ReadRc(&vk, dir, sizeof(dir), ext, sizeof(ext), &fps, &prefs, &titlems, &stopms, title, sizeof(title), prefix, sizeof(prefix))) return false;
++  if (fps > 0) { g_max_fps = fps; SetDlgItemInt(hwndDlg, IDC_MAXFPS, g_max_fps, FALSE); }
++  if (prefs >= 0)
++  {
++    g_prefs = prefs;
++    g_titlems = titlems;
++    g_stop_after_msec = stopms;
++    lstrcpynA(g_title, title, sizeof(g_title));
++  }
++  time_t t = time(NULL);
++  char ts[32];
++  strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", localtime(&t));
++  snprintf(buf, bufsz, "%s\\%s_%s.%s", dir, prefix[0] ? prefix : "ReaCap", ts, ext);
++  return true;
++}
++#endif
++
+ HWND g_hwnd;
+ 
+ typedef struct {
+@@ -1124,7 +1183,7 @@
+       UpdateCaption(hwndDlg);
+       UpdateStatusText(hwndDlg);
+ 
+-      SetTimer(hwndDlg,1,30,NULL);
++      SetTimer(hwndDlg,1,15,NULL);
+ 
+       if (!GetAsyncKeyState(VK_SHIFT))
+       {
+@@ -1152,6 +1211,9 @@
+       g_prefs = GetPrivateProfileInt("licecap", "prefs", g_prefs, g_ini_file.Get());
+       g_titlems = GetPrivateProfileInt("licecap", "titlems", g_titlems, g_ini_file.Get());
+       g_stop_after_msec = GetPrivateProfileInt("licecap", "stopafter", g_stop_after_msec, g_ini_file.Get());
++#ifdef _WIN32
++      { int vk, fps = 0; char d[1024], e[16]; if (ReadRc(&vk, d, sizeof(d), e, sizeof(e), &fps)) { RegisterHotKey(hwndDlg, RC_HOTKEY_ID, 0, vk); if (fps > 0) { g_max_fps = fps; SetDlgItemInt(hwndDlg, IDC_MAXFPS, g_max_fps, FALSE); } } }
++#endif
+ 
+       GetPrivateProfileString("licecap","title","",g_title,sizeof(g_title),g_ini_file.Get());
+ 
+@@ -1374,7 +1436,12 @@
+     break;
+ #ifdef _WIN32
+     case WM_HOTKEY:
+-      if (lParam == MAKELPARAM(MOD_CONTROL|MOD_ALT, 'P') && (g_prefs&16)) // prefs check not necessary
++      if (wParam == RC_HOTKEY_ID)
++      {
++        if (g_cap_state) SendMessage(hwndDlg, WM_COMMAND, IDC_STOP, 0);
++        else { g_rc_auto = true; SendMessage(hwndDlg, WM_COMMAND, IDC_REC, 0); g_rc_auto = false; }
++      }
++      else if (lParam == MAKELPARAM(MOD_CONTROL|MOD_ALT, 'P') && (g_prefs&16)) // prefs check not necessary
+       {
+         SendMessage(hwndDlg, WM_COMMAND, IDC_REC, 0);
+       }
+@@ -1553,7 +1620,12 @@
+ 
+             qb.Add("",1);
+ 
+-            if (WDL_ChooseFileForSave(hwndDlg, "Choose file for recording", NULL, g_last_fn,
++#ifdef _WIN32
++            if (AutoFilename(hwndDlg, g_last_fn, sizeof(g_last_fn)) ||
++#else
++            if (
++#endif
++              WDL_ChooseFileForSave(hwndDlg, "Choose file for recording", NULL, g_last_fn,
+               (char*)qb.Get(), tab[bm][1] + 1, false, g_last_fn, sizeof(g_last_fn),
+               MAKEINTRESOURCE(IDD_SAVEOPTS),(void*)SaveOptsProc, 
+ #ifdef _WIN32
+@@ -1710,7 +1782,8 @@
+                 g_frate_avg=0.0;
+                 g_ms_written = 0;
+ 
+-                g_last_frame_capture_time = g_cap_prerolluntil = timeGetTime()+PREROLL_AMT;
++                if (g_rc_auto) { g_cap_prerolluntil = 0; g_last_frame_capture_time = timeGetTime() - (1000 / wdl_max(g_max_fps, 1)); }
++                else g_last_frame_capture_time = g_cap_prerolluntil = timeGetTime()+PREROLL_AMT;
+                 g_cap_state=1;
+                 UpdateCaption(hwndDlg);
+                 UpdateStatusText(hwndDlg);
+--- a/licecap/licecap.rc	2026-12-06 18:38:33.619791900 -0500
++++ b/licecap/licecap.rc	2026-12-06 19:21:16.187507100 -0500
+@@ -1,191 +1,191 @@
+-//Microsoft Developer Studio generated resource script.
+-//
+-#include "resource.h"
+-
+-#define APSTUDIO_READONLY_SYMBOLS
+-/////////////////////////////////////////////////////////////////////////////
+-//
+-// Generated from the TEXTINCLUDE 2 resource.
+-//
+-#include "afxres.h"
+-
+-/////////////////////////////////////////////////////////////////////////////
+-#undef APSTUDIO_READONLY_SYMBOLS
+-
+-/////////////////////////////////////////////////////////////////////////////
+-// English (U.S.) resources
+-
+-#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_ENU)
+-#ifdef _WIN32
+-LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+-#pragma code_page(1252)
+-#endif //_WIN32
+-
+-/////////////////////////////////////////////////////////////////////////////
+-//
+-// Dialog
+-//
+-
+-IDD_DIALOG1 DIALOG DISCARDABLE  0, 0, 551, 335
+-STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+-CAPTION "LICEcap"
+-FONT 8, "MS Sans Serif"
+-BEGIN
+-    PUSHBUTTON      "Insert...",IDC_INSERT,430,320,41,12
+-    PUSHBUTTON      "Record...",IDC_REC,474,320,41,12
+-    PUSHBUTTON      "Stop",IDC_STOP,517,320,30,12
+-    LTEXT           "Max FPS:",IDC_MAXFPS_LBL,4,322,32,8
+-    EDITTEXT        IDC_MAXFPS,37,320,17,12,ES_AUTOHSCROLL | ES_NUMBER
+-    LTEXT           "Size:",IDC_DIMLBL_1,61,322,16,8
+-    EDITTEXT        IDC_XSZ,80,320,21,12,ES_AUTOHSCROLL | ES_NUMBER
+-    LTEXT           "x",IDC_DIMLBL,103,322,8,8
+-    EDITTEXT        IDC_YSZ,110,320,21,12,ES_AUTOHSCROLL | ES_NUMBER
+-    CONTROL         "Status (i.e. 640x480 x fps 3:21 etc)",IDC_STATUS,"Static",
+-                    SS_LEFTNOWORDWRAP | WS_GROUP,7,322,420,8
+-    CONTROL         "",IDC_VIEWRECT,"Static",SS_BLACKFRAME,4,4,543,314
+-END
+-
+-IDD_SAVEOPTS DIALOGEX 0, 0, 317, 93
+-STYLE DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
+-EXSTYLE WS_EX_CONTROLPARENT
+-FONT 8, "MS Sans Serif"
+-BEGIN
+-    GROUPBOX        "Display in animation",IDC_STATIC,0,4,99,51
+-    CONTROL         "title frame:",IDC_TITLEUSE,"Button",BS_AUTOCHECKBOX | 
+-                    WS_TABSTOP,6,18,45,10
+-    EDITTEXT        IDC_MS,54,16,26,13,ES_AUTOHSCROLL
+-    LTEXT           "sec",IDC_STATIC,82,18,14,8
+-    CONTROL         "elapsed time",IDC_TIMELINE,"Button",BS_AUTOCHECKBOX | 
+-                    WS_TABSTOP,6,31,76,10
+-    CONTROL         "mouse button press",IDC_MOUSECAP,"Button",
+-                    BS_AUTOCHECKBOX | WS_TABSTOP,6,43,75,10
+-    EDITTEXT        IDC_TITLE,105,8,208,36,ES_MULTILINE | ES_WANTRETURN
+-    CONTROL         "Big font",IDC_BIGFONT,"Button",BS_AUTOCHECKBOX | 
+-                    WS_TABSTOP,275,46,37,10
+-    PUSHBUTTON      "WEBM options...",IDC_BUTTON1,238,77,75,14
+-    CONTROL         "Control+Alt+P pauses recording",IDC_SSPAUSE,"Button",
+-                    BS_AUTOCHECKBOX | WS_TABSTOP,105,46,115,10
+-    LTEXT           ".GIF repeat count (0=infinite):",IDC_STATIC,0,63,92,8
+-    EDITTEXT        IDC_LOOPCNT,94,61,34,13,ES_AUTOHSCROLL
+-    CONTROL         "Use .GIF transparency for smaller files",IDC_CHECK1,
+-                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,132,62,134,10
+-    CONTROL         "Automatically stop after",IDC_CHECK2,"Button",
+-                    BS_AUTOCHECKBOX | WS_TABSTOP,2,78,87,10
+-    EDITTEXT        IDC_STOPAFTER_SEC,92,77,26,13,ES_AUTOHSCROLL
+-    LTEXT           "seconds",IDC_STOPAFTER_SEC_LBL,120,79,28,8
+-END
+-
+-IDD_INSERT DIALOGEX 0, 0, 281, 122
+-STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+-CAPTION "Insert text frame"
+-FONT 8, "MS Shell Dlg", 400, 0, 0x1
+-BEGIN
+-    EDITTEXT        IDC_EDIT,5,5,270,96,ES_MULTILINE | ES_AUTOVSCROLL | 
+-                    ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL
+-    LTEXT           "Duration:",IDC_STATIC,5,108,32,8
+-    EDITTEXT        IDC_MS,39,106,27,12,ES_AUTOHSCROLL
+-    LTEXT           "Alpha:",IDC_STATIC,80,108,25,8
+-    EDITTEXT        IDC_ALPHA,105,106,27,12,ES_AUTOHSCROLL
+-    PUSHBUTTON      "Insert (0)",IDOK,190,106,41,12
+-    PUSHBUTTON      "Close",IDCANCEL,235,106,41,12
+-END
+-
+-IDD_OPTIONS DIALOG DISCARDABLE  0, 0, 317, 78
+-STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+-CAPTION "WEBM options"
+-FONT 8, "MS Sans Serif"
+-BEGIN
+-    GROUPBOX        "WEBM options",IDC_STATIC,4,4,309,51
+-    LTEXT           "Video bitrate:",IDC_STATIC,8,17,42,8
+-    LTEXT           "Audio bitrate:",IDC_STATIC,8,32,42,8
+-    EDITTEXT        IDC_EDIT1,51,15,34,13,ES_AUTOHSCROLL
+-    EDITTEXT        IDC_EDIT2,51,30,34,13,ES_AUTOHSCROLL
+-    LTEXT           "kbps",IDC_STATIC,87,17,16,8
+-    LTEXT           "kbps",IDC_STATIC,87,32,16,8
+-    PUSHBUTTON      "Ok",IDOK,263,59,50,14
+-END
+-
+-
+-/////////////////////////////////////////////////////////////////////////////
+-//
+-// DESIGNINFO
+-//
+-
+-#ifdef APSTUDIO_INVOKED
+-GUIDELINES DESIGNINFO DISCARDABLE 
+-BEGIN
+-    IDD_DIALOG1, DIALOG
+-    BEGIN
+-        LEFTMARGIN, 4
+-        RIGHTMARGIN, 547
+-        TOPMARGIN, 4
+-        BOTTOMMARGIN, 332
+-    END
+-
+-    IDD_SAVEOPTS, DIALOG
+-    BEGIN
+-        RIGHTMARGIN, 313
+-        TOPMARGIN, 4
+-        BOTTOMMARGIN, 92
+-    END
+-
+-    IDD_OPTIONS, DIALOG
+-    BEGIN
+-        LEFTMARGIN, 4
+-        RIGHTMARGIN, 313
+-        TOPMARGIN, 4
+-        BOTTOMMARGIN, 73
+-    END
+-END
+-#endif    // APSTUDIO_INVOKED
+-
+-
+-#ifdef APSTUDIO_INVOKED
+-/////////////////////////////////////////////////////////////////////////////
+-//
+-// TEXTINCLUDE
+-//
+-
+-1 TEXTINCLUDE DISCARDABLE 
+-BEGIN
+-    "resource.h\0"
+-END
+-
+-2 TEXTINCLUDE DISCARDABLE 
+-BEGIN
+-    "#include ""afxres.h""\r\n"
+-    "\0"
+-END
+-
+-3 TEXTINCLUDE DISCARDABLE 
+-BEGIN
+-    "\r\n"
+-    "\0"
+-END
+-
+-#endif    // APSTUDIO_INVOKED
+-
+-
+-/////////////////////////////////////////////////////////////////////////////
+-//
+-// Icon
+-//
+-
+-// Icon with lowest ID value placed first to ensure application icon
+-// remains consistent on all systems.
+-IDI_ICON1               ICON    DISCARDABLE     "icon1.ico"
+-#endif    // English (U.S.) resources
+-/////////////////////////////////////////////////////////////////////////////
+-
+-
+-
+-#ifndef APSTUDIO_INVOKED
+-/////////////////////////////////////////////////////////////////////////////
+-//
+-// Generated from the TEXTINCLUDE 3 resource.
+-//
+-
+-
+-/////////////////////////////////////////////////////////////////////////////
+-#endif    // not APSTUDIO_INVOKED
+-
++//Microsoft Developer Studio generated resource script.
++//
++#include "resource.h"
++
++#define APSTUDIO_READONLY_SYMBOLS
++/////////////////////////////////////////////////////////////////////////////
++//
++// Generated from the TEXTINCLUDE 2 resource.
++//
++#include "winres.h"
++
++/////////////////////////////////////////////////////////////////////////////
++#undef APSTUDIO_READONLY_SYMBOLS
++
++/////////////////////////////////////////////////////////////////////////////
++// English (U.S.) resources
++
++#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_ENU)
++#ifdef _WIN32
++LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
++#pragma code_page(1252)
++#endif //_WIN32
++
++/////////////////////////////////////////////////////////////////////////////
++//
++// Dialog
++//
++
++IDD_DIALOG1 DIALOG DISCARDABLE  0, 0, 551, 335
++STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
++CAPTION "LICEcap"
++FONT 8, "MS Sans Serif"
++BEGIN
++    PUSHBUTTON      "Insert...",IDC_INSERT,430,320,41,12
++    PUSHBUTTON      "Record...",IDC_REC,474,320,41,12
++    PUSHBUTTON      "Stop",IDC_STOP,517,320,30,12
++    LTEXT           "Max FPS:",IDC_MAXFPS_LBL,4,322,32,8
++    EDITTEXT        IDC_MAXFPS,37,320,17,12,ES_AUTOHSCROLL | ES_NUMBER
++    LTEXT           "Size:",IDC_DIMLBL_1,61,322,16,8
++    EDITTEXT        IDC_XSZ,80,320,21,12,ES_AUTOHSCROLL | ES_NUMBER
++    LTEXT           "x",IDC_DIMLBL,103,322,8,8
++    EDITTEXT        IDC_YSZ,110,320,21,12,ES_AUTOHSCROLL | ES_NUMBER
++    CONTROL         "Status (i.e. 640x480 x fps 3:21 etc)",IDC_STATUS,"Static",
++                    SS_LEFTNOWORDWRAP | WS_GROUP,7,322,420,8
++    CONTROL         "",IDC_VIEWRECT,"Static",SS_BLACKFRAME,4,4,543,314
++END
++
++IDD_SAVEOPTS DIALOGEX 0, 0, 317, 93
++STYLE DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
++EXSTYLE WS_EX_CONTROLPARENT
++FONT 8, "MS Sans Serif"
++BEGIN
++    GROUPBOX        "Display in animation",IDC_STATIC,0,4,99,51
++    CONTROL         "title frame:",IDC_TITLEUSE,"Button",BS_AUTOCHECKBOX | 
++                    WS_TABSTOP,6,18,45,10
++    EDITTEXT        IDC_MS,54,16,26,13,ES_AUTOHSCROLL
++    LTEXT           "sec",IDC_STATIC,82,18,14,8
++    CONTROL         "elapsed time",IDC_TIMELINE,"Button",BS_AUTOCHECKBOX | 
++                    WS_TABSTOP,6,31,76,10
++    CONTROL         "mouse button press",IDC_MOUSECAP,"Button",
++                    BS_AUTOCHECKBOX | WS_TABSTOP,6,43,75,10
++    EDITTEXT        IDC_TITLE,105,8,208,36,ES_MULTILINE | ES_WANTRETURN
++    CONTROL         "Big font",IDC_BIGFONT,"Button",BS_AUTOCHECKBOX | 
++                    WS_TABSTOP,275,46,37,10
++    PUSHBUTTON      "WEBM options...",IDC_BUTTON1,238,77,75,14
++    CONTROL         "Control+Alt+P pauses recording",IDC_SSPAUSE,"Button",
++                    BS_AUTOCHECKBOX | WS_TABSTOP,105,46,115,10
++    LTEXT           ".GIF repeat count (0=infinite):",IDC_STATIC,0,63,92,8
++    EDITTEXT        IDC_LOOPCNT,94,61,34,13,ES_AUTOHSCROLL
++    CONTROL         "Use .GIF transparency for smaller files",IDC_CHECK1,
++                    "Button",BS_AUTOCHECKBOX | WS_TABSTOP,132,62,134,10
++    CONTROL         "Automatically stop after",IDC_CHECK2,"Button",
++                    BS_AUTOCHECKBOX | WS_TABSTOP,2,78,87,10
++    EDITTEXT        IDC_STOPAFTER_SEC,92,77,26,13,ES_AUTOHSCROLL
++    LTEXT           "seconds",IDC_STOPAFTER_SEC_LBL,120,79,28,8
++END
++
++IDD_INSERT DIALOGEX 0, 0, 281, 122
++STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
++CAPTION "Insert text frame"
++FONT 8, "MS Shell Dlg", 400, 0, 0x1
++BEGIN
++    EDITTEXT        IDC_EDIT,5,5,270,96,ES_MULTILINE | ES_AUTOVSCROLL | 
++                    ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL
++    LTEXT           "Duration:",IDC_STATIC,5,108,32,8
++    EDITTEXT        IDC_MS,39,106,27,12,ES_AUTOHSCROLL
++    LTEXT           "Alpha:",IDC_STATIC,80,108,25,8
++    EDITTEXT        IDC_ALPHA,105,106,27,12,ES_AUTOHSCROLL
++    PUSHBUTTON      "Insert (0)",IDOK,190,106,41,12
++    PUSHBUTTON      "Close",IDCANCEL,235,106,41,12
++END
++
++IDD_OPTIONS DIALOG DISCARDABLE  0, 0, 317, 78
++STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
++CAPTION "WEBM options"
++FONT 8, "MS Sans Serif"
++BEGIN
++    GROUPBOX        "WEBM options",IDC_STATIC,4,4,309,51
++    LTEXT           "Video bitrate:",IDC_STATIC,8,17,42,8
++    LTEXT           "Audio bitrate:",IDC_STATIC,8,32,42,8
++    EDITTEXT        IDC_EDIT1,51,15,34,13,ES_AUTOHSCROLL
++    EDITTEXT        IDC_EDIT2,51,30,34,13,ES_AUTOHSCROLL
++    LTEXT           "kbps",IDC_STATIC,87,17,16,8
++    LTEXT           "kbps",IDC_STATIC,87,32,16,8
++    PUSHBUTTON      "Ok",IDOK,263,59,50,14
++END
++
++
++/////////////////////////////////////////////////////////////////////////////
++//
++// DESIGNINFO
++//
++
++#ifdef APSTUDIO_INVOKED
++GUIDELINES DESIGNINFO DISCARDABLE 
++BEGIN
++    IDD_DIALOG1, DIALOG
++    BEGIN
++        LEFTMARGIN, 4
++        RIGHTMARGIN, 547
++        TOPMARGIN, 4
++        BOTTOMMARGIN, 332
++    END
++
++    IDD_SAVEOPTS, DIALOG
++    BEGIN
++        RIGHTMARGIN, 313
++        TOPMARGIN, 4
++        BOTTOMMARGIN, 92
++    END
++
++    IDD_OPTIONS, DIALOG
++    BEGIN
++        LEFTMARGIN, 4
++        RIGHTMARGIN, 313
++        TOPMARGIN, 4
++        BOTTOMMARGIN, 73
++    END
++END
++#endif    // APSTUDIO_INVOKED
++
++
++#ifdef APSTUDIO_INVOKED
++/////////////////////////////////////////////////////////////////////////////
++//
++// TEXTINCLUDE
++//
++
++1 TEXTINCLUDE DISCARDABLE 
++BEGIN
++    "resource.h\0"
++END
++
++2 TEXTINCLUDE DISCARDABLE 
++BEGIN
++    "#include ""winres.h""\r\n"
++    "\0"
++END
++
++3 TEXTINCLUDE DISCARDABLE 
++BEGIN
++    "\r\n"
++    "\0"
++END
++
++#endif    // APSTUDIO_INVOKED
++
++
++/////////////////////////////////////////////////////////////////////////////
++//
++// Icon
++//
++
++// Icon with lowest ID value placed first to ensure application icon
++// remains consistent on all systems.
++IDI_ICON1               ICON    DISCARDABLE     "icon1.ico"
++#endif    // English (U.S.) resources
++/////////////////////////////////////////////////////////////////////////////
++
++
++
++#ifndef APSTUDIO_INVOKED
++/////////////////////////////////////////////////////////////////////////////
++//
++// Generated from the TEXTINCLUDE 3 resource.
++//
++
++
++/////////////////////////////////////////////////////////////////////////////
++#endif    // not APSTUDIO_INVOKED
++
+--- a/WDL/lice/lice_lcf.cpp	2026-12-06 18:38:33.533667500 -0500
++++ b/WDL/lice/lice_lcf.cpp	2026-12-06 20:20:42.418429800 -0500
+@@ -18,7 +18,7 @@
+   memset(&m_compstream,0,sizeof(m_compstream));
+   if (m_file)
+   {
+-    if (deflateInit(&m_compstream,9)!=Z_OK)
++    if (deflateInit(&m_compstream,1)!=Z_OK)
+     {
+       delete m_file; 
+       m_file=0;

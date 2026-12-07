@@ -53,20 +53,6 @@
         <source main="main" file="SoundDesignTools/QikWhoosh.jsfx">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.jsfx</source>
       </version>
     </reapack>
-    <reapack name="ReaRandomMod.lua" type="script" desc="FX Randomizer &amp; Modulator — one-click FX parameter randomizer with native LFOs">
-      <metadata>
-        <description>Randomizes the parameters of the focused or last-touched track FX in one click, with guardrails (bypass/wet/gain protection, avoid-extremes margin), per-parameter locks for re-rolling, and optional native REAPER parameter-modulation LFOs wired onto the rolled parameters. Every roll is one undo point. Requires REAPER 7+ and ReaImGui.</description>
-        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
-      </metadata>
-      <version name="1.0.1" author="Ed" time="2026-11-21T13:18:31Z">
-        <changelog><![CDATA[Unified ReaperTools palette: cool two-tone surfaces, cyan accent, square corners.]]></changelog>
-        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaRandomMod.lua</source>
-      </version>
-      <version name="1.0.0" author="Ed" time="2026-11-16T00:00:00Z">
-        <changelog><![CDATA[Initial release]]></changelog>
-        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaRandomMod.lua</source>
-      </version>
-    </reapack>
     <reapack name="ReaHaptics.lua" type="script" desc="ReaHaptics — haptic curve generator (Unreal/Unity/Godot)">
       <metadata>
         <description>Turns a REAPER audio item into a haptic feedback curve and exports it for Unreal (CSV), Unity (AnimationCurve JSON) or Godot 4 (.tres)</description>
@@ -87,6 +73,31 @@
       <version name="1.0.1" author="Ed" time="2026-11-16T20:00:00Z">
         <changelog><![CDATA[Godot 4 .tres export now uses the real Curve format. Cancel in save dialog no longer re-prompts.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaHaptics.lua</source>
+      </version>
+    </reapack>
+    <reapack name="ReaCap.lua" type="script" desc="ReaCap — LICEcap handler: hotkey capture, auto-import">
+      <metadata>
+        <description>Thin handler for the bundled LICEcap (v1.32 patched: global hotkey, zero preroll, no Save dialog, fast LCF compression; GPL, patch and build script in ReaCap/source). Arm it, frame the area in LICEcap, then press your hotkey from any window to start/stop recording. Supports clip title/title frame, elapsed time, mouse clicks, auto-stop, and configurable FPS. Auto-imports the .lcf clip onto the selected track at the edit cursor and advances the cursor. Requires ReaImGui and js_ReaScriptAPI.</description>
+        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
+      </metadata>
+      <version name="1.0.0" author="Ed" time="2026-12-06T20:30:00Z">
+        <changelog><![CDATA[Initial v1.0.0 release: global hotkey capture via patched LICEcap v1.32, zero-preroll .lcf recording at configurable FPS (default 30), clip title/title frame/filename prefix, elapsed time, mouse clicks, auto-stop, and automatic import onto the selected track at the edit cursor.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap.lua</source>
+        <source file="ReaCap/licecap.exe">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/licecap.exe</source>
+        <source file="ReaCap/source/licecap-silent.patch">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/source/licecap-silent.patch</source>
+        <source file="ReaCap/source/build.bat">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/source/build.bat</source>
+        <source file="ReaCap/LICEcap-license.txt">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/LICEcap-license.txt</source>
+      </version>
+    </reapack>
+    <reapack name="ReaStats.lua" type="script" desc="ReaStats — render-gated VST/FX usage tracker &amp; recap dashboard">
+      <metadata>
+        <description>Tracks VST/CLAP/AU/JSFX/ReaPlug usage by treating REAPER renders as the commit boundary. Run ReaStats_Tracker.lua in the background (toggleable, ideal as a startup action): FX added and removed before a render log as abandoned experiments, while FX present at render (including bypassed) log as committed use. Open ReaStats_Overview.lua for a Wrapped-style recap, sortable triage table (Workhorse / Hidden Gem / Exp. Trap / Dusty), 12-week trends, same-track chains, and category overlap against your installed FX. Overview requires ReaImGui.</description>
+        <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
+      </metadata>
+      <version name="1.0.0" author="Ed" time="2026-12-06T20:50:00Z">
+        <changelog><![CDATA[Initial v1.0.0 release: ReaStats_Tracker.lua (background render-gated FX tracker) and ReaStats_Overview.lua (Recap, Plugins triage table, Trends, Chains & Category Overlap).]]></changelog>
+        <source main="main" file="ReaStats_Tracker.lua">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaStats_Tracker.lua</source>
+        <source main="main" file="ReaStats_Overview.lua">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaStats_Overview.lua</source>
       </version>
     </reapack>
   </category>
