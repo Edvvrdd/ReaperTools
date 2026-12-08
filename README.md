@@ -52,7 +52,7 @@ Haptic curve generator (`ReaHaptics.lua`). Converts a REAPER audio item into an 
 
 ### ReaCap
 
-Global-hotkey screen capture handler (`ReaCap.lua` + bundled patched [LICEcap](https://github.com/justinfrankel/licecap) v1.32). Arm it, frame the capture region in LICEcap, and press your global hotkey from any window to start and stop recording with zero preroll and no Save dialog. Supports clip titles, title frames, elapsed time, mouse clicks, auto-stop, and configurable FPS; automatically imports the `.lcf` clip onto the selected track at the edit cursor.
+Global-hotkey screen capture handler (`ReaCap.lua` + bundled patched [LICEcap](https://github.com/justinfrankel/licecap) v1.32). Arm it, frame the capture region in LICEcap, and press your global hotkey from any window to start and stop recording with zero preroll and no Save dialog. Supports an optional global marker hotkey (drops `<title> 1`, `<title> 2`, ... markers on import, plus a `<title>` marker at the start of every clip), clip titles, title frames, elapsed time, mouse clicks, auto-stop, and configurable FPS; automatically imports the `.lcf` clip onto the selected track at the edit cursor.
 
 <!-- Add demo GIF here -->
 

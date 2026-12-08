@@ -84,6 +84,14 @@
         <description>Thin handler for the bundled LICEcap (v1.32 patched: global hotkey, zero preroll, no Save dialog, fast LCF compression; GPL, patch and build script in ReaCap/source). Arm it, frame the area in LICEcap, then press your hotkey from any window to start/stop recording. Supports clip title/title frame, elapsed time, mouse clicks, auto-stop, and configurable FPS. Auto-imports the .lcf clip onto the selected track at the edit cursor and advances the cursor. Requires ReaImGui and js_ReaScriptAPI.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="1.1.0" author="Ed" time="2026-12-08T22:10:00Z">
+        <changelog><![CDATA[Added global marker hotkey (recorded via patched LICEcap into licecap_markers.txt and applied on import as "<title> 1", "<title> 2", ...); automatically drops a "<title>" project marker at the start of each imported clip.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap.lua</source>
+        <source file="ReaCap/licecap.exe">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/licecap.exe</source>
+        <source file="ReaCap/source/licecap-silent.patch">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/source/licecap-silent.patch</source>
+        <source file="ReaCap/source/build.bat">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/source/build.bat</source>
+        <source file="ReaCap/LICEcap-license.txt">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/LICEcap-license.txt</source>
+      </version>
       <version name="1.0.0" author="Ed" time="2026-12-06T20:30:00Z">
         <changelog><![CDATA[Initial v1.0.0 release: global hotkey capture via patched LICEcap v1.32, zero-preroll .lcf recording at configurable FPS (default 30), clip title/title frame/filename prefix, elapsed time, mouse clicks, auto-stop, and automatic import onto the selected track at the edit cursor.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap.lua</source>

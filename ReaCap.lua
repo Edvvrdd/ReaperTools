@@ -1,6 +1,6 @@
 -- @description ReaCap
 -- @author Ed
--- @version 1.0.0
+-- @version 1.1.0
 -- @about
 --   # ReaCap — LICEcap handler
 --
@@ -13,6 +13,9 @@
 --   Requires ReaImGui and js_ReaScriptAPI (LICEcap window detection, hotkey capture).
 --   LICEcap: https://github.com/justinfrankel/licecap
 -- @changelog
+--   v1.1.0
+--   - Added global marker hotkey: press while recording to log timestamps, applied on import as "<title> 1", "<title> 2", ...
+--   - Automatically drops a "<title>" project marker at the start of each imported clip.
 --   v1.0.0
 --   - Initial release.
 
@@ -57,6 +60,7 @@ end
 
 local ctx = r.ImGui_CreateContext("ReaCap")
 local vk = tonumber(r.GetExtState(SECTION, "vk")) or 0
+local marker_vk = tonumber(r.GetExtState(SECTION, "marker_vk")) or 0
 local fps = tonumber(r.GetExtState(SECTION, "fps")) or DEFAULT_FPS
 local title_txt = r.GetExtState(SECTION, "title") or ""
 local use_title_frame = r.GetExtState(SECTION, "title_frame") == "1"
@@ -69,8 +73,8 @@ local use_autostop = r.GetExtState(SECTION, "autostop") == "1"
 local autostop_sec = tonumber(r.GetExtState(SECTION, "autostop_sec")) or 10.0
 local status = ""
 local armed = false
-local hwnd, job, exe_path, rc_text -- LICEcap window; { track, pos } while recording; ...
-local capturing_key, last_poll = false, r.time_precise()
+local hwnd, job, exe_path, rc_text -- LICEcap window; { track, pos, name } while recording
+local capturing_key, last_poll = nil, r.time_precise()
 
 local function save_ext(k, v) r.SetExtState(SECTION, k, tostring(v), true) end
 local function sanitize_name(s)
@@ -96,7 +100,7 @@ end
 local function beside_exe(name) return (exe_path:gsub("[^\\]+$", name)) end
 
 -- The patched LICEcap reads licecap_rc.txt (vk, dir, ext, fps, prefs, titlems, stopms,
--- title, filename prefix) beside its exe. Rewritten whenever any setting or project changes.
+-- title, filename prefix, marker_vk) beside its exe. Rewritten whenever any setting or project changes.
 local function sync_rc()
   local _, proj = r.EnumProjects(-1)
   local dir = (proj ~= "" and proj:match("^(.*)[\\/]") or r.GetProjectPath("")) .. "\\Video"
@@ -108,12 +112,24 @@ local function sync_rc()
     vk, dir, EXT, fps, prefs,
     math.floor(title_sec * 1000 + 0.5),
     math.floor(autostop_sec * 1000 + 0.5),
-    title_clean, prefix,
+    title_clean, prefix, marker_vk,
   }, "\n") .. "\n"
   if text == rc_text then return end
   r.RecursiveCreateDirectory(dir, 0)
   local f = io.open(beside_exe("licecap_rc.txt"), "w")
   if f then f:write(text); f:close(); rc_text = text end
+end
+
+local function read_markers() -- LICEcap appends marker timestamps (ms) to licecap_markers.txt
+  local out = {}
+  local f = io.open(beside_exe("licecap_markers.txt"), "r")
+  if not f then return out end
+  for line in f:lines() do
+    local ms = tonumber(line)
+    if ms then out[#out + 1] = ms / 1000 end
+  end
+  f:close()
+  return out
 end
 
 local function last_file() -- LICEcap stores the file it just recorded as lastfn in its ini
@@ -142,26 +158,34 @@ local function disarm()
   armed, hwnd, job = false, nil, nil
 end
 
-local function import(path, tr, pos)
+local function import(path, j)
   local src = r.PCM_Source_CreateFromFile(path)
   local len = src and r.GetMediaSourceLength(src) or 0
   if len <= 0 then status = "Saved " .. path .. " but REAPER cannot read it." return end
-  if not r.ValidatePtr2(0, tr, "MediaTrack*") then status = "Track was deleted. Clip kept at " .. path return end
+  if not r.ValidatePtr2(0, j.track, "MediaTrack*") then status = "Track was deleted. Clip kept at " .. path return end
   r.Undo_BeginBlock()
-  local item = r.AddMediaItemToTrack(tr)
-  r.SetMediaItemInfo_Value(item, "D_POSITION", pos)
+  local item = r.AddMediaItemToTrack(j.track)
+  r.SetMediaItemInfo_Value(item, "D_POSITION", j.pos)
   r.SetMediaItemInfo_Value(item, "D_LENGTH", len)
   local take = r.AddTakeToMediaItem(item)
   r.SetMediaItemTake_Source(take, src)
   r.GetSetMediaItemTakeInfo_String(take, "P_NAME", path:match("[^\\]+$"), true)
-  r.SetEditCurPos(pos + len, true, false)
+  local markers = read_markers()
+  r.AddProjectMarker2(0, false, j.pos, 0, j.name, -1, 0)
+  for i, dt in ipairs(markers) do
+    r.AddProjectMarker2(0, false, j.pos + math.min(dt, len), 0, j.name .. " " .. i, -1, 0)
+  end
+  r.SetEditCurPos(j.pos + len, true, false)
   r.UpdateItemInProject(item)
   r.UpdateArrange()
   r.Undo_EndBlock("ReaCap: import clip", -1)
-  status = string.format("Imported %.1fs clip.", len)
+  local n = #markers
+  status = n > 0
+    and string.format("Imported %.1fs clip (+%d marker%s).", len, n, n == 1 and "" or "s")
+    or string.format("Imported %.1fs clip.", len)
 end
 
--- Runs every frame while armed. LICEcap owns the hotkey; we watch its window title.
+-- Runs every frame while armed. LICEcap owns the hotkeys; we watch its window title.
 local function step()
   if hwnd and not r.JS_Window_IsWindow(hwnd) then armed, hwnd, job, status = false, nil, nil, "LICEcap was closed." return end
   if not hwnd then
@@ -174,7 +198,13 @@ local function step()
   if rec and not job then
     local tr = r.GetSelectedTrack(0, 0)
     if tr then
-      job, status = { track = tr, pos = r.GetCursorPosition() }, "Recording... press the hotkey to stop."
+      local base = title_txt:gsub("[\r\n]+", " "):match("^%s*(.-)%s*$")
+      job = {
+        track = tr,
+        pos = r.GetCursorPosition(),
+        name = base ~= "" and base or "ReaCap",
+      }
+      status = "Recording... press the hotkey to stop."
     else
       r.JS_WindowMessage_Post(hwnd, "WM_COMMAND", IDC_STOP, 0, 0, 0)
       status = "Select a track first."
@@ -182,7 +212,7 @@ local function step()
   elseif not rec and job then
     local j, path = job, last_file()
     job = nil
-    if path then import(path, j.track, j.pos) else status = "Could not find the recorded file." end
+    if path then import(path, j) else status = "Could not find the recorded file." end
   end
 end
 
@@ -235,12 +265,17 @@ local function draw()
   row("Track", tr ~= nil, tr and name or "select a track")
   row("Position", true, r.format_timestr_pos(r.GetCursorPosition(), "", 5) .. " (edit cursor)")
 
-  r.ImGui_SeparatorText(ctx, "Hotkey")
+  r.ImGui_SeparatorText(ctx, "Hotkeys")
+  local key_w = (r.ImGui_GetContentRegionAvail(ctx) - L.gutter) / 2
   r.ImGui_BeginDisabled(ctx, armed)
-  local lbl = capturing_key and "Press a key... (Esc cancels)" or key_name(vk)
-  if r.ImGui_Button(ctx, lbl .. "##key", -1, 0) then capturing_key = true end
+  local rec_lbl = capturing_key == "rec" and "Press a key..." or ("Record: " .. key_name(vk))
+  if r.ImGui_Button(ctx, rec_lbl .. "##key", key_w, 0) then capturing_key = "rec" end
+  r.ImGui_SameLine(ctx)
+  local mrk_lbl = capturing_key == "marker" and "Press a key..." or ("Marker: " .. key_name(marker_vk))
+  if r.ImGui_Button(ctx, mrk_lbl .. "##mkey", key_w, 0) then capturing_key = "marker" end
+  if r.ImGui_IsItemClicked(ctx, 1) then marker_vk = 0; save_ext("marker_vk", 0) end
   r.ImGui_EndDisabled(ctx)
-  r.ImGui_TextDisabled(ctx, "Global while armed: the key is taken from other apps.")
+  r.ImGui_TextDisabled(ctx, "Global while armed. Right-click Marker to clear.")
 
   r.ImGui_SeparatorText(ctx, "Title")
   r.ImGui_SetNextItemWidth(ctx, -1)
@@ -301,11 +336,16 @@ end
 local function loop()
   if capturing_key then -- hotkey capture (GetDown reports presses since the last poll)
     local pressed = r.JS_VKeys_GetDown(last_poll)
-    for k = 8, 254 do
-      if (pressed:byte(k) or 0) ~= 0 then
-        if k ~= 0x1B then vk = k; r.SetExtState(SECTION, "vk", tostring(k), true) end
-        capturing_key = false
-        break
+    if pressed then
+      for k = 8, 254 do
+        if (pressed:byte(k) or 0) ~= 0 then
+          if k ~= 0x1B then
+            if capturing_key == "rec" then vk = k; save_ext("vk", k)
+            else marker_vk = k; save_ext("marker_vk", k) end
+          end
+          capturing_key = nil
+          break
+        end
       end
     end
   end
@@ -314,7 +354,7 @@ local function loop()
 
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
-  local vis, open = r.ImGui_Begin(ctx, "ReaCap v1.0.0", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, open = r.ImGui_Begin(ctx, "ReaCap v1.1.0", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
     draw()
     r.ImGui_End(ctx)
