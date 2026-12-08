@@ -40,7 +40,7 @@ Multiband rig manager (`ReaBlender.lua` + `ReaBlenderFilter.jsfx`). Select a tra
 
 ### QikWhoosh
 
-Whoosh envelope tool (`QikWhoosh.lua` + `QikWhoosh.jsfx`). Select a folder track, shape a volume and pan curve on the diamond canvas, and write native track envelopes over the time selection (or child items). Automatically adds the bundled real-time granulator JSFX to first-layer child tracks.
+Whoosh envelope tool (`QikWhoosh.lua` + `QikWhoosh.jsfx`). Select any track with a valid time selection, shape a volume and pan curve on the diamond canvas, and write native track envelopes. When a folder track is selected, can also add the bundled real-time granulator JSFX to its first-layer child tracks.
 
 <!-- Add demo GIF here -->
 
@@ -58,7 +58,7 @@ Global-hotkey screen capture handler (`ReaCap.lua` + bundled patched [LICEcap](h
 
 ### ReaStats
 
-Render-gated VST/FX usage tracker and recap dashboard (`ReaStats_Tracker.lua` + `ReaStats_Overview.lua`). Run `ReaStats_Tracker.lua` as a toggleable background action (or startup action): plugins added and removed before a render log as abandoned experiments, while plugins present when a render finishes (including bypassed) log as committed use. Open `ReaStats_Overview.lua` for a Wrapped-style recap, sortable triage table (*Workhorse / Hidden Gem / Exp. Trap / Dusty*), 12-week trends, same-track chains, and category overlap against your installed FX.
+Render-gated VST/FX usage tracker and recap dashboard (`ReaStats_Tracker.lua` + `ReaStats_Overview.lua`). Run `ReaStats_Tracker.lua` as a toggleable background action (or startup action): plugins added and removed before a render log as abandoned experiments, while plugins present when a render finishes (including bypassed) log as committed use to `<ResourcePath>/Data/ReaStats.csv`. Open `ReaStats_Overview.lua` for a Wrapped-style recap, **Reaper Wrapped** scheduled auto-popup (pick a date and repeat cadence), sortable triage table (*Workhorse / Hidden Gem / Exp. Trap / Dusty*), 12-week trends, same-track chains, category overlap against your installed FX, and a two-step Reset button.
 
 <!-- Add demo GIF here -->
 

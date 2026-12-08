@@ -23,9 +23,13 @@
     </reapack>
     <reapack name="QikWhoosh.lua" type="script" desc="QikWhoosh — whoosh volume/pan envelopes">
       <metadata>
-        <description>Whoosh envelope tool: select a folder track, shape a Volume + Pan curve in a small window, and write it as native track envelopes over the time selection or the child items. Adds the QikWhoosh Granulator JSFX to the first-layer child tracks. Requires ReaImGui.</description>
+        <description>Whoosh envelope tool: select any track with a valid time selection, shape a Volume + Pan curve in a small window, and write it as native track envelopes. When a folder track is selected, also adds the QikWhoosh Granulator JSFX to its first-layer child tracks. Requires ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="2.1.1" author="Ed" time="2026-12-07T19:38:00Z">
+        <changelog><![CDATA[Removed folder-track requirement: Volume and Pan envelopes now write to any selected track with a valid time selection. Granulator actions remain available when a folder track with child tracks is selected.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
+      </version>
       <version name="2.1.0" author="Ed" time="2026-11-29T15:00:00Z">
         <changelog><![CDATA[Peak volume slider; pan-through-center-at-peak button; Granulator Options window with Apply to Children; granulator now only goes on first-layer child tracks (e.g. ReaBlender band folders), not buckets.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
@@ -91,9 +95,14 @@
     </reapack>
     <reapack name="ReaStats.lua" type="script" desc="ReaStats — render-gated VST/FX usage tracker &amp; recap dashboard">
       <metadata>
-        <description>Tracks VST/CLAP/AU/JSFX/ReaPlug usage by treating REAPER renders as the commit boundary. Run ReaStats_Tracker.lua in the background (toggleable, ideal as a startup action): FX added and removed before a render log as abandoned experiments, while FX present at render (including bypassed) log as committed use. Open ReaStats_Overview.lua for a Wrapped-style recap, sortable triage table (Workhorse / Hidden Gem / Exp. Trap / Dusty), 12-week trends, same-track chains, and category overlap against your installed FX. Overview requires ReaImGui.</description>
+        <description>Tracks VST/CLAP/AU/JSFX/ReaPlug usage by treating REAPER renders as the commit boundary. Run ReaStats_Tracker.lua in the background (toggleable, ideal as a startup action): FX added and removed before a render log as abandoned experiments, while FX present at render (including bypassed) log as committed use, appended to a local CSV log. Open ReaStats_Overview.lua for a Wrapped-style recap with optional Reaper Wrapped scheduled auto-popup, sortable triage table (Workhorse / Hidden Gem / Exp. Trap / Dusty), 12-week trends, same-track chains, category overlap against installed FX, and a two-step Reset button. Overview requires ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="1.0.5" author="Ed" time="2026-12-07T19:38:00Z">
+        <changelog><![CDATA[Added Reaper Wrapped scheduled auto-popup (configurable date + Once/Weekly/Monthly/Quarterly/Yearly repeat); moved tracker persistence from in-memory Lua table to append-only Data/ReaStats.csv; added two-step confirmation Reset button to Overview.]]></changelog>
+        <source main="main" file="ReaStats_Tracker.lua">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaStats_Tracker.lua</source>
+        <source main="main" file="ReaStats_Overview.lua">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaStats_Overview.lua</source>
+      </version>
       <version name="1.0.0" author="Ed" time="2026-12-06T20:50:00Z">
         <changelog><![CDATA[Initial v1.0.0 release: ReaStats_Tracker.lua (background render-gated FX tracker) and ReaStats_Overview.lua (Recap, Plugins triage table, Trends, Chains & Category Overlap).]]></changelog>
         <source main="main" file="ReaStats_Tracker.lua">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaStats_Tracker.lua</source>

@@ -1,20 +1,26 @@
 -- @description QikWhoosh
 -- @author Ed
--- @version 2.1.0
+-- @version 2.1.1
 -- @provides [main] .
 -- [effect] SoundDesignTools/QikWhoosh.jsfx
 -- @about
 --   # QikWhoosh — Whoosh Envelopes + Granulator
 --
---   Select a folder track. QikWhoosh writes a Volume and a Pan envelope on it
---   (over the time selection, or the span of the items in its child tracks)
---   and can add the QikWhoosh Granulator JSFX to every child track.
+--   Select any track and make a time selection. QikWhoosh writes a Volume and
+--   a Pan envelope on it over the time selection, and (when a folder track is
+--   selected) can add the QikWhoosh Granulator JSFX to its first-layer child
+--   tracks.
 --
---   Workflow: drop sounds on the child tracks, click "Add Granulator to
---   Children", shape the curve, click "Apply Envelopes", then render.
+--   Workflow: make a time selection, shape the curve, click "Apply Envelopes",
+--   then render.
 --
 --   Requires ReaImGui.
 -- @changelog
+--   v2.1.1
+--   - Removed folder-track requirement: Volume and Pan envelopes now write to
+--     any selected track as long as a valid time selection exists.
+--   - Granulator actions stay enabled when a folder track with children is
+--     selected.
 --   v2.1.0
 --   - Peak volume slider; button to pass the pan through center at the peak.
 --   - Granulator Options window with Apply to Children.
@@ -79,37 +85,27 @@ local function save(k) r.SetExtState(SECTION, "v2_" .. k, tostring(S[k]), true) 
 -- Project helpers
 ---------------------------------------------------------------------
 
--- Selected folder track, its leaf (non-folder) descendants, and its direct children
--- (the ReaBlender band folders, or plain child tracks when there are no sub-folders).
+-- Selected track, plus its direct children if it is a folder track.
 local function get_target()
   local tr = r.GetSelectedTrack(0, 0)
-  if not tr or r.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") ~= 1 then return nil, {}, {} end
-  local leaves, kids, depth = {}, {}, 1
-  local i, n = r.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER"), r.CountTracks(0)
-  while i < n and depth > 0 do
-    local c = r.GetTrack(0, i)
-    local d = r.GetMediaTrackInfo_Value(c, "I_FOLDERDEPTH")
-    if d <= 0 then leaves[#leaves + 1] = c end
-    if depth == 1 then kids[#kids + 1] = c end
-    depth = depth + d
-    i = i + 1
-  end
-  return tr, leaves, kids
-end
-
--- Time selection, else the span of the items on the leaf tracks.
-local function get_span(leaves)
-  local s, e = r.GetSet_LoopTimeRange(false, false, 0, 0, false)
-  if e > s then return s, e end
-  s, e = math.huge, -math.huge
-  for _, tr in ipairs(leaves) do
-    for j = 0, r.CountTrackMediaItems(tr) - 1 do
-      local it = r.GetTrackMediaItem(tr, j)
-      local p = r.GetMediaItemInfo_Value(it, "D_POSITION")
-      s = math.min(s, p)
-      e = math.max(e, p + r.GetMediaItemInfo_Value(it, "D_LENGTH"))
+  if not tr then return nil, {} end
+  local kids = {}
+  if r.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH") == 1 then
+    local depth = 1
+    local i, n = r.GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER"), r.CountTracks(0)
+    while i < n and depth > 0 do
+      local c = r.GetTrack(0, i)
+      local d = r.GetMediaTrackInfo_Value(c, "I_FOLDERDEPTH")
+      if depth == 1 then kids[#kids + 1] = c end
+      depth = depth + d
+      i = i + 1
     end
   end
+  return tr, kids
+end
+
+local function get_span()
+  local s, e = r.GetSet_LoopTimeRange(false, false, 0, 0, false)
   if e > s then return s, e end
 end
 
@@ -135,8 +131,8 @@ local function set_params(tr, fx)
 end
 
 local function apply_to_children()
-  local parent, _, kids = get_target()
-  if not parent then status = "Select a folder track first." return end
+  local parent, kids = get_target()
+  if not parent or #kids == 0 then status = "Select a folder track with child tracks first." return end
   local n = 0
   with_undo("granulator options", function()
     for _, tr in ipairs(kids) do
@@ -148,8 +144,8 @@ local function apply_to_children()
 end
 
 local function add_granulators()
-  local parent, _, kids = get_target()
-  if not parent then status = "Select a folder track first." return end
+  local parent, kids = get_target()
+  if not parent or #kids == 0 then status = "Select a folder track with child tracks first." return end
   local added = 0
   with_undo("add granulator", function()
     for _, tr in ipairs(kids) do
@@ -219,15 +215,15 @@ local function get_env(tr, name, cmd)
 end
 
 local function apply_envelopes()
-  local parent, leaves = get_target()
-  if not parent then status = "Select a folder track first." return end
-  local t0, t1 = get_span(leaves)
-  if not t0 then status = "Make a time selection, or put items on the child tracks." return end
+  local tr = get_target()
+  if not tr then status = "Select a track first." return end
+  local t0, t1 = get_span()
+  if not t0 then status = "Make a time selection first." return end
   local sel = {}
   for i = 0, r.CountSelectedTracks(0) - 1 do sel[#sel + 1] = r.GetSelectedTrack(0, i) end
   with_undo("apply envelopes", function()
-    r.SetMediaTrackInfo_Value(parent, "I_AUTOMODE", 1) -- read
-    local vol = get_env(parent, "Volume", 40406)
+    r.SetMediaTrackInfo_Value(tr, "I_AUTOMODE", 1) -- read
+    local vol = get_env(tr, "Volume", 40406)
     if vol then
       -- point values are in the envelope's own scaling (fader scaling by default)
       local mode = r.GetEnvelopeScalingMode(vol)
@@ -236,8 +232,8 @@ local function apply_envelopes()
       local low = floor_db <= -59 and 0.0 or r.ScaleToEnvelopeMode(mode, 10 ^ (floor_db / 20))
       write_env(vol, low, top, low, t0, t1)
     end
-    if S.pan0 ~= 0 or S.pan1 ~= 0 or r.GetTrackEnvelopeByName(parent, "Pan") then
-      local pan = get_env(parent, "Pan", 40407)
+    if S.pan0 ~= 0 or S.pan1 ~= 0 or r.GetTrackEnvelopeByName(tr, "Pan") then
+      local pan = get_env(tr, "Pan", 40407)
       if pan then -- straight line start -> end, optionally through center across the peak
         r.DeleteEnvelopePointRange(pan, t0 - 0.001, t1 + 0.001)
         r.InsertEnvelopePoint(pan, t0, S.pan0, 0, 0, false, true)
@@ -250,10 +246,10 @@ local function apply_envelopes()
         r.Envelope_SortPoints(pan)
       end
     end
-    r.SetOnlyTrackSelected(parent)
-    for _, tr in ipairs(sel) do if valid(tr) then r.SetTrackSelected(tr, true) end end
+    r.SetOnlyTrackSelected(tr)
+    for _, s in ipairs(sel) do if valid(s) then r.SetTrackSelected(s, true) end end
   end)
-  status = string.format("Envelopes written over %.2fs on %s.", t1 - t0, select(2, r.GetTrackName(parent)))
+  status = string.format("Envelopes written over %.2fs on %s.", t1 - t0, select(2, r.GetTrackName(tr)))
 end
 
 ---------------------------------------------------------------------
@@ -433,23 +429,25 @@ local function panel_canvas()
   r.ImGui_DrawList_AddTriangleFilled(dl, fall_x + ts - 3, ymid, fall_x - ts + 3, ymid - ts + 4, fall_x - ts + 3, ymid + ts - 4, C.Accent)
 end
 
-local function panel_header()
-  local parent, leaves, kids = get_target()
+local function panel_header(tr, kids, t0, t1)
   r.ImGui_AlignTextToFramePadding(ctx)
-  if not parent then
-    r.ImGui_TextColored(ctx, C.Warn, "Select a folder track.")
+  if not tr then
+    r.ImGui_TextColored(ctx, C.Warn, "Select a track.")
     return
   end
-  local _, name = r.GetTrackName(parent)
-  local t0, t1 = get_span(leaves)
+  local _, name = r.GetTrackName(tr)
   r.ImGui_Text(ctx, "Target: " .. name)
   r.ImGui_SameLine(ctx)
-  r.ImGui_TextDisabled(ctx, string.format("(%d child tracks, %s)", #kids,
-    t0 and string.format("%.2fs", t1 - t0) or "no time selection / items"))
+  local span_txt = t0 and string.format("%.2fs", t1 - t0) or "no time selection"
+  if #kids > 0 then
+    r.ImGui_TextDisabled(ctx, string.format("(%d child tracks, %s)", #kids, span_txt))
+  else
+    r.ImGui_TextDisabled(ctx, "(" .. span_txt .. ")")
+  end
 end
 
 local show_opts = false
-local function panel_options()
+local function panel_options(kids)
   r.ImGui_SetNextWindowSize(ctx, 380, 340, r.ImGui_Cond_FirstUseEver())
   local vis, o = r.ImGui_Begin(ctx, "Granulator Options##qw", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
@@ -459,10 +457,12 @@ local function panel_options()
       if r.ImGui_IsItemClicked(ctx, 1) then S[g[1]] = D[g[1]]; save(g[1]) end
       if ch then S[g[1]] = v; save(g[1]) end
     end
+    r.ImGui_BeginDisabled(ctx, #kids == 0)
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x2E7FB4FF)
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x3A97D4FF)
     if r.ImGui_Button(ctx, "Apply to Children", -1, L.apply_h) then todo = apply_to_children end
     r.ImGui_PopStyleColor(ctx, 2)
+    r.ImGui_EndDisabled(ctx)
     r.ImGui_TextDisabled(ctx, "New granulators also start with these values.")
     r.ImGui_End(ctx)
   end
@@ -473,11 +473,15 @@ local function loop()
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
   r.ImGui_SetNextWindowSizeConstraints(ctx, 480, 600, 4000, 4000)
-  local vis, open = r.ImGui_Begin(ctx, "QikWhoosh v2.1.0", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, open = r.ImGui_Begin(ctx, "QikWhoosh v2.1.1", true, r.ImGui_WindowFlags_NoCollapse())
+  local tr, kids = get_target()
+  local t0, t1 = get_span()
   if vis then
-    panel_header()
+    panel_header(tr, kids, t0, t1)
     local bw = (r.ImGui_GetContentRegionAvail(ctx) - 8) / 2
+    r.ImGui_BeginDisabled(ctx, #kids == 0)
     if r.ImGui_Button(ctx, "Add Granulator to Children", bw, 0) then todo = add_granulators end
+    r.ImGui_EndDisabled(ctx)
     r.ImGui_SameLine(ctx)
     if r.ImGui_Button(ctx, "Granulator Options...", -1, 0) then show_opts = not show_opts end
 
@@ -502,17 +506,19 @@ local function loop()
     if r.ImGui_Button(ctx, "Pass through center at the peak", -1, 0) then S.pan_peak = on and 0 or 1; save("pan_peak") end
     if on then r.ImGui_PopStyleColor(ctx) end
 
+    r.ImGui_BeginDisabled(ctx, not tr or not t0)
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x2E7FB4FF)
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x3A97D4FF)
     if r.ImGui_Button(ctx, "Apply Envelopes", -1, L.apply_h) then todo = apply_envelopes end
     r.ImGui_PopStyleColor(ctx, 2)
+    r.ImGui_EndDisabled(ctx)
     if status ~= "" then r.ImGui_TextWrapped(ctx, status) end
 
     if r.ImGui_IsWindowFocused(ctx) and not r.ImGui_IsAnyItemActive(ctx)
         and r.ImGui_IsKeyPressed(ctx, r.ImGui_Key_Escape()) then open = false end
     r.ImGui_End(ctx)
   end
-  if show_opts then panel_options() end
+  if show_opts then panel_options(kids) end
   pop_theme()
 
   if todo then local f = todo; todo = nil; f() end

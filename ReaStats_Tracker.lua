@@ -1,5 +1,5 @@
 -- @description ReaStats Tracker — background render-gated VST/FX usage tracker
--- @version 1.0.0
+-- @version 1.0.5
 -- @author Ed
 -- @about
 --   Optional always-on background toggle script (register as a startup action if desired).
@@ -9,17 +9,20 @@
 --     - FX removed before any render occurs counts as "abandoned" (failed experiment).
 --     - FX present (including bypassed) when a render finishes counts as "committed",
 --       recording render events for trends and same-track FX pairs for chain analysis.
---   Read-only on the project. Writes stats to <REAPER Resource Path>/Data/ReaStats.lua.
+--   Read-only on the project. Appends stats to <REAPER Resource Path>/Data/ReaStats.csv.
 --   Zero dependencies beyond REAPER.
 
 local r = reaper
 
 local SECTION = "ReaStats"
-local DATA_PATH = r.GetResourcePath() .. "/Data/ReaStats.lua"
+local DATA_PATH = r.GetResourcePath() .. "/Data/ReaStats.csv"
+local CSV_HEADER = "ts,event,render_id,project,fx_key,fx_name,vendor,fmt,pair_key\n"
 local POLL_SEC = 0.5
 local HEARTBEAT_SEC = 2.0
+local WRAPPED_CHECK_SEC = 30.0
 
-local _, _, sect_id, cmd_id = r.get_action_context()
+local _, script_path, sect_id, cmd_id = r.get_action_context()
+local OVERVIEW_PATH = (script_path:match("^(.*[\\/])") or "") .. "ReaStats_Overview.lua"
 
 -- =========================================================================
 -- FX NAME NORMALIZATION
@@ -63,104 +66,43 @@ local function get_take_fx_canonical(take, idx)
 end
 
 -- =========================================================================
--- PERSISTENCE (atomic Lua table file in <ResourcePath>/Data/ReaStats.lua)
+-- PERSISTENCE (append-only CSV log in <ResourcePath>/Data/ReaStats.csv)
 -- =========================================================================
-local function new_db()
-  return {
-    version = 1,
-    total_renders = 0,
-    plugins = {}, -- [key] = { name, vendor, fmt, committed, abandoned, auditions, first_seen, last_committed, last_seen }
-    events = {},  -- { ts, proj, fx = { key1, key2, ... } }
-    pairs = {},   -- ["keyA\tkeyB"] = count (sorted pair, same track at render)
-  }
+local function csv_esc(v)
+  local s = tostring(v or ""):gsub("[\r\n]+", " ")
+  if s:find('[,"]') then return '"' .. s:gsub('"', '""') .. '"' end
+  return s
 end
 
-local function load_db()
-  local f = io.open(DATA_PATH, "r")
-  if not f then return new_db() end
-  local src = f:read("*a")
-  f:close()
-  if not src or src == "" then return new_db() end
-  local fn = load(src, "ReaStats.lua", "t", {})
-  if not fn then return new_db() end
-  local ok, data = pcall(fn)
-  if not ok or type(data) ~= "table" then return new_db() end
-  data.plugins = data.plugins or {}
-  data.events = data.events or {}
-  data.pairs = data.pairs or {}
-  data.total_renders = data.total_renders or 0
-  return data
+local function csv_row(ts, ev, rid, proj, key, name, vendor, fmt, pair_key)
+  return table.concat({
+    tostring(ts), ev, csv_esc(rid), csv_esc(proj),
+    csv_esc(key), csv_esc(name), csv_esc(vendor), csv_esc(fmt), csv_esc(pair_key),
+  }, ",") .. "\n"
 end
 
-local function serialize_val(v, out)
-  local t = type(v)
-  if t == "number" then
-    out[#out + 1] = tostring(v)
-  elseif t == "boolean" then
-    out[#out + 1] = v and "true" or "false"
-  elseif t == "string" then
-    out[#out + 1] = string.format("%q", v)
-  elseif t == "table" then
-    out[#out + 1] = "{"
-    local n = #v
-    if n > 0 then
-      for i = 1, n do
-        if i > 1 then out[#out + 1] = "," end
-        serialize_val(v[i], out)
-      end
-    else
-      local first = true
-      for k, val in pairs(v) do
-        if not first then out[#out + 1] = "," end
-        first = false
-        out[#out + 1] = "["
-        serialize_val(k, out)
-        out[#out + 1] = "]="
-        serialize_val(val, out)
-      end
-    end
-    out[#out + 1] = "}"
-  else
-    out[#out + 1] = "nil"
-  end
-end
-
-local function save_db(db)
+local function append_csv(rows)
+  if #rows == 0 then return false end
   r.RecursiveCreateDirectory(r.GetResourcePath() .. "/Data", 0)
-  local out = { "return " }
-  serialize_val(db, out)
-  local tmp = DATA_PATH .. ".tmp"
-  local f = io.open(tmp, "w")
+  local need_header = true
+  local check = io.open(DATA_PATH, "r")
+  if check then
+    local sz = check:seek("end") or 0
+    check:close()
+    need_header = (sz == 0)
+  end
+  local f = io.open(DATA_PATH, "a")
   if not f then return false end
-  f:write(table.concat(out))
+  if need_header then f:write(CSV_HEADER) end
+  f:write(table.concat(rows))
   f:close()
-  os.remove(DATA_PATH)
-  os.rename(tmp, DATA_PATH)
-  r.SetExtState(SECTION, "db_rev", tostring(os.time()) .. "_" .. tostring(db.total_renders), false)
+  r.SetExtState(SECTION, "db_rev", tostring(os.time()) .. "_" .. tostring(math.floor(r.time_precise() * 1000)), false)
   return true
 end
 
-local function touch_plugin(db, raw_name, now)
-  local key, display, vendor, fmt = parse_fx_name(raw_name)
-  if not key then return nil end
-  local p = db.plugins[key]
-  if not p then
-    p = {
-      name = display,
-      vendor = vendor,
-      fmt = fmt,
-      committed = 0,
-      abandoned = 0,
-      auditions = 0,
-      first_seen = now,
-      last_committed = 0,
-      last_seen = now,
-    }
-    db.plugins[key] = p
-  else
-    p.last_seen = now
-  end
-  return key, p
+local function current_project_name()
+  local _, pfn = r.EnumProjects(-1)
+  return pfn:match("([^\\/]+)%.rpp$") or pfn:match("([^\\/]+)$") or "Unsaved"
 end
 
 -- =========================================================================
@@ -222,16 +164,16 @@ end
 -- =========================================================================
 -- RUNTIME STATE
 -- =========================================================================
-local db = load_db()
 local proj_ptr, proj_path = r.EnumProjects(-1)
 local last_scc = r.GetProjectStateChangeCount(0)
 local was_rendering = false
 local last_poll = 0
 local last_heartbeat = 0
-local dirty = false
+local last_reset_seq = r.GetExtState(SECTION, "reset_seq")
+local render_seq = 0
 
 -- Session-local FX tracking:
---   known[guid] = { key = ..., raw = ..., committed = bool }
+--   known[guid] = { key, name, vendor, fmt, committed = bool }
 -- FX already present when the project loads are treated as committed=true so
 -- deleting old FX from a reopened project doesn't inflate "abandoned".
 local known = {}
@@ -240,9 +182,9 @@ local function seed_known()
   known = {}
   local by_guid = snapshot_project()
   for guid, raw in pairs(by_guid) do
-    local key = parse_fx_name(raw)
+    local key, name, vendor, fmt = parse_fx_name(raw)
     if key then
-      known[guid] = { key = key, raw = raw, committed = true }
+      known[guid] = { key = key, name = name, vendor = vendor, fmt = fmt, committed = true }
     end
   end
 end
@@ -255,23 +197,26 @@ local function record_render_commit()
   local now = os.time()
   local by_guid, chains = snapshot_project()
   local seen_keys = {}
-  local event_fx = {}
+  local meta = {}
+  local rows = {}
+  local proj = current_project_name()
+  render_seq = render_seq + 1
+  local rid = tostring(now) .. "_" .. tostring(render_seq)
 
   for guid, raw in pairs(by_guid) do
-    local key, p = touch_plugin(db, raw, now)
-    if key and p then
+    local key, name, vendor, fmt = parse_fx_name(raw)
+    if key then
+      meta[key] = { name = name, vendor = vendor, fmt = fmt }
       -- Count each plugin once per render event (prevents 20 tracks of ReaEQ from skewing one render)
       -- ponytail: unique-per-render keeps survival rate meaningful; track raw instance count later if needed
       if not seen_keys[key] then
         seen_keys[key] = true
-        p.committed = p.committed + 1
-        p.last_committed = now
-        event_fx[#event_fx + 1] = key
+        rows[#rows + 1] = csv_row(now, "commit", rid, proj, key, name, vendor, fmt, "")
       end
       if known[guid] then
         known[guid].committed = true
       else
-        known[guid] = { key = key, raw = raw, committed = true }
+        known[guid] = { key = key, name = name, vendor = vendor, fmt = fmt, committed = true }
       end
     end
   end
@@ -289,38 +234,29 @@ local function record_render_commit()
     end
     table.sort(list)
     for i = 1, #list - 1 do
+      local m = meta[list[i]] or {}
       for j = i + 1, #list do
-        local pk = list[i] .. "\t" .. list[j]
-        db.pairs[pk] = (db.pairs[pk] or 0) + 1
+        rows[#rows + 1] = csv_row(now, "pair", rid, proj, list[i], m.name, m.vendor, m.fmt, list[j])
       end
     end
   end
 
-  if #event_fx > 0 then
-    db.total_renders = db.total_renders + 1
-    local _, pfn = r.EnumProjects(-1)
-    local pname = pfn:match("([^\\/]+)%.rpp$") or pfn:match("([^\\/]+)$") or "Unsaved"
-    db.events[#db.events + 1] = { ts = now, proj = pname, fx = event_fx }
-    -- Keep event log bounded to last 5000 renders
-    if #db.events > 5000 then
-      table.remove(db.events, 1)
-    end
-    dirty = true
-  end
+  append_csv(rows)
 end
 
 local function diff_project_fx()
   local now = os.time()
   local by_guid = snapshot_project()
+  local proj = current_project_name()
+  local rows = {}
 
   -- Detect newly added FX -> enters audition pool (committed = false)
   for guid, raw in pairs(by_guid) do
     if not known[guid] then
-      local key, p = touch_plugin(db, raw, now)
-      if key and p then
-        p.auditions = p.auditions + 1
-        known[guid] = { key = key, raw = raw, committed = false }
-        dirty = true
+      local key, name, vendor, fmt = parse_fx_name(raw)
+      if key then
+        known[guid] = { key = key, name = name, vendor = vendor, fmt = fmt, committed = false }
+        rows[#rows + 1] = csv_row(now, "audition", "", proj, key, name, vendor, fmt, "")
       end
     end
   end
@@ -329,14 +265,70 @@ local function diff_project_fx()
   for guid, info in pairs(known) do
     if not by_guid[guid] then
       if not info.committed then
-        local p = db.plugins[info.key]
-        if p then
-          p.abandoned = p.abandoned + 1
-          dirty = true
-        end
+        rows[#rows + 1] = csv_row(now, "abandoned", "", proj, info.key, info.name, info.vendor, info.fmt, "")
       end
       known[guid] = nil
     end
+  end
+
+  append_csv(rows)
+end
+
+-- =========================================================================
+-- REAPER WRAPPED AUTO-POPUP SCHEDULER
+-- =========================================================================
+local function days_in_month(y, m)
+  return os.date("*t", os.time({ year = y, month = m + 1, day = 0, hour = 12 })).day
+end
+
+local function advance_ymd(ymd, rep)
+  local y, m, d = ymd:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+  if not y then return nil end
+  y, m, d = tonumber(y), tonumber(m), tonumber(d)
+  if rep == "weekly" then
+    return os.date("%Y-%m-%d", os.time({ year = y, month = m, day = d + 7, hour = 12 }))
+  elseif rep == "monthly" or rep == "quarterly" then
+    m = m + (rep == "quarterly" and 3 or 1)
+    while m > 12 do m = m - 12; y = y + 1 end
+    d = math.min(d, days_in_month(y, m))
+  elseif rep == "yearly" then
+    y = y + 1
+    d = math.min(d, days_in_month(y, m))
+  else
+    return nil
+  end
+  return string.format("%04d-%02d-%02d", y, m, d)
+end
+
+local function overview_running()
+  local hb = tonumber(r.GetExtState(SECTION, "overview_hb")) or 0
+  return hb > 0 and (r.time_precise() - hb) < 5.0
+end
+
+local function check_wrapped_schedule()
+  if r.GetExtState(SECTION, "wrapped_enabled") ~= "1" then return end
+  local target = r.GetExtState(SECTION, "wrapped_date")
+  if not target:match("^%d%d%d%d%-%d%d%-%d%d$") then return end
+  local today = os.date("%Y-%m-%d")
+  if today < target then return end
+
+  local rep = r.GetExtState(SECTION, "wrapped_repeat")
+  if rep == "" or rep == "once" then
+    r.SetExtState(SECTION, "wrapped_enabled", "0", true)
+  else
+    local next_d = target
+    for _ = 1, 500 do -- ponytail: guard against bad system clock
+      local adv = advance_ymd(next_d, rep)
+      if not adv then break end
+      next_d = adv
+      if next_d > today then break end
+    end
+    r.SetExtState(SECTION, "wrapped_date", next_d, true)
+  end
+
+  if not overview_running() and OVERVIEW_PATH ~= "" then
+    local ov_cmd = r.AddRemoveReaScript(true, 0, OVERVIEW_PATH, true)
+    if ov_cmd and ov_cmd ~= 0 then r.Main_OnCommand(ov_cmd, 0) end
   end
 end
 
@@ -347,6 +339,7 @@ seed_known()
 r.SetToggleCommandState(sect_id, cmd_id, 1)
 r.RefreshToolbar2(sect_id, cmd_id)
 r.SetExtState(SECTION, "tracker_hb", tostring(r.time_precise()), false)
+local last_wrapped_check = -WRAPPED_CHECK_SEC -- check immediately on start
 
 local function loop()
   local t = r.time_precise()
@@ -357,6 +350,11 @@ local function loop()
     r.SetExtState(SECTION, "tracker_hb", tostring(t), false)
   end
 
+  if t - last_wrapped_check >= WRAPPED_CHECK_SEC then
+    last_wrapped_check = t
+    check_wrapped_schedule()
+  end
+
   -- Render state checked every frame so fast renders aren't missed
   local rendering = is_rendering_now()
   if rendering then
@@ -364,12 +362,16 @@ local function loop()
   elseif was_rendering then
     was_rendering = false
     record_render_commit()
-    if dirty then save_db(db); dirty = false end
   end
 
   -- Throttled project FX diffing
   if t - last_poll >= POLL_SEC then
     last_poll = t
+    local rseq = r.GetExtState(SECTION, "reset_seq")
+    if rseq ~= last_reset_seq then
+      last_reset_seq = rseq
+      seed_known()
+    end
     local cur_proj, cur_path = r.EnumProjects(-1)
     if cur_proj ~= proj_ptr or cur_path ~= proj_path then
       -- Project tab switched or new project opened: re-seed without marking old project's FX abandoned
@@ -381,7 +383,6 @@ local function loop()
       if scc ~= last_scc then
         last_scc = scc
         diff_project_fx()
-        if dirty then save_db(db); dirty = false end
       end
     end
   end
@@ -390,7 +391,6 @@ local function loop()
 end
 
 r.atexit(function()
-  if dirty then save_db(db) end
   r.SetToggleCommandState(sect_id, cmd_id, 0)
   r.RefreshToolbar2(sect_id, cmd_id)
   r.SetExtState(SECTION, "tracker_hb", "0", false)

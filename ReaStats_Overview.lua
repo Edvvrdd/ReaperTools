@@ -1,5 +1,5 @@
 -- @description ReaStats Overview — render-gated VST/FX usage recap & triage dashboard
--- @version 1.0.0
+-- @version 1.0.5
 -- @author Ed
 -- @about
 --   Visualizes data collected by ReaStats_Tracker.lua alongside your installed FX list:
@@ -20,7 +20,8 @@ if not r.ImGui_CreateContext then
 end
 
 local SECTION = "ReaStats"
-local DATA_PATH = r.GetResourcePath() .. "/Data/ReaStats.lua"
+local DATA_PATH = r.GetResourcePath() .. "/Data/ReaStats.csv"
+local LEGACY_DATA_PATH = r.GetResourcePath() .. "/Data/ReaStats.lua"
 
 -- =========================================================================
 -- PALETTE & LAYOUT CONSTANTS (DESIGN_DOC.md §1, §2, §8)
@@ -136,23 +137,119 @@ local function infer_category(name, fmt)
 end
 
 -- =========================================================================
--- DATA LOADING (ReaStats.lua + EnumInstalledFX)
+-- DATA LOADING (ReaStats.csv + EnumInstalledFX)
 -- =========================================================================
+local function parse_csv_line(line)
+  local fields, i, n = {}, 1, #line
+  while i <= n + 1 do
+    if i <= n and line:sub(i, i) == '"' then
+      local buf = {}
+      i = i + 1
+      while i <= n do
+        local c = line:sub(i, i)
+        if c == '"' then
+          if line:sub(i + 1, i + 1) == '"' then
+            buf[#buf + 1] = '"'
+            i = i + 2
+          else
+            i = i + 1
+            break
+          end
+        else
+          buf[#buf + 1] = c
+          i = i + 1
+        end
+      end
+      fields[#fields + 1] = table.concat(buf)
+      if line:sub(i, i) == "," then i = i + 1 else break end
+    else
+      local comma = line:find(",", i, true)
+      if comma then
+        fields[#fields + 1] = line:sub(i, comma - 1)
+        i = comma + 1
+      else
+        fields[#fields + 1] = line:sub(i)
+        break
+      end
+    end
+  end
+  return fields
+end
+
 local function load_db()
-  local empty = { version = 1, total_renders = 0, plugins = {}, events = {}, pairs = {} }
+  local data = { version = 1, total_renders = 0, plugins = {}, events = {}, pairs = {} }
   local f = io.open(DATA_PATH, "r")
-  if not f then return empty end
-  local src = f:read("*a")
+  if not f then return data end
+
+  local renders_by_id = {}
+  local first = true
+  for raw in f:lines() do
+    local line = raw:gsub("\r$", "")
+    if first then
+      first = false
+      if line:sub(1, 9) == "ts,event," then goto continue end
+    end
+    if line == "" then goto continue end
+    local cols = parse_csv_line(line)
+    local ts = tonumber(cols[1])
+    local ev = cols[2]
+    local rid = cols[3] or ""
+    local proj = cols[4] or ""
+    local key = cols[5] or ""
+    local name = cols[6] or ""
+    local vendor = cols[7] or ""
+    local fmt = cols[8] or "Other"
+    local pair_key = cols[9] or ""
+    if not ts or key == "" then goto continue end
+
+    local function ensure_plugin()
+      local p = data.plugins[key]
+      if not p then
+        p = {
+          name = name ~= "" and name or key,
+          vendor = vendor,
+          fmt = fmt ~= "" and fmt or "Other",
+          committed = 0,
+          abandoned = 0,
+          auditions = 0,
+          first_seen = ts,
+          last_committed = 0,
+          last_seen = ts,
+        }
+        data.plugins[key] = p
+      else
+        if ts < p.first_seen then p.first_seen = ts end
+        if ts > p.last_seen then p.last_seen = ts end
+      end
+      return p
+    end
+
+    if ev == "commit" then
+      local p = ensure_plugin()
+      p.committed = p.committed + 1
+      if ts > p.last_committed then p.last_committed = ts end
+      local id = rid ~= "" and rid or (tostring(ts) .. "_" .. proj)
+      local rev_ev = renders_by_id[id]
+      if not rev_ev then
+        rev_ev = { ts = ts, proj = proj, fx = {} }
+        renders_by_id[id] = rev_ev
+        data.events[#data.events + 1] = rev_ev
+        data.total_renders = data.total_renders + 1
+      end
+      rev_ev.fx[#rev_ev.fx + 1] = key
+    elseif ev == "audition" then
+      local p = ensure_plugin()
+      p.auditions = p.auditions + 1
+    elseif ev == "abandoned" then
+      local p = ensure_plugin()
+      p.abandoned = p.abandoned + 1
+    elseif ev == "pair" and pair_key ~= "" then
+      local pk = key .. "\t" .. pair_key
+      data.pairs[pk] = (data.pairs[pk] or 0) + 1
+    end
+    ::continue::
+  end
   f:close()
-  if not src or src == "" then return empty end
-  local fn = load(src, "ReaStats.lua", "t", {})
-  if not fn then return empty end
-  local ok, data = pcall(fn)
-  if not ok or type(data) ~= "table" then return empty end
-  data.plugins = data.plugins or {}
-  data.events = data.events or {}
-  data.pairs = data.pairs or {}
-  data.total_renders = data.total_renders or 0
   return data
 end
 
@@ -411,10 +508,65 @@ local sort_col = "committed"
 local sort_asc = false
 local stats = build_stats(db, installed, period_idx)
 
+-- Reaper Wrapped auto-popup schedule (shared with ReaStats_Tracker via ExtState)
+local MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+local REPEATS = {
+  { id = "once",      label = "Once" },
+  { id = "weekly",    label = "Weekly" },
+  { id = "monthly",   label = "Monthly" },
+  { id = "quarterly", label = "Quarterly" },
+  { id = "yearly",    label = "Yearly" },
+}
+
+local function days_in_month(y, m)
+  return os.date("*t", os.time({ year = y, month = m + 1, day = 0, hour = 12 })).day
+end
+
+local function load_wrapped_cfg()
+  local en = r.GetExtState(SECTION, "wrapped_enabled") == "1"
+  local ds = r.GetExtState(SECTION, "wrapped_date")
+  local y, m, d = ds:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+  if not y then
+    local now_t = os.date("*t")
+    y, m, d = now_t.year, 12, 31
+  else
+    y, m, d = tonumber(y), tonumber(m), tonumber(d)
+  end
+  local rep = r.GetExtState(SECTION, "wrapped_repeat")
+  local valid_rep = false
+  for _, rp in ipairs(REPEATS) do if rp.id == rep then valid_rep = true break end end
+  if not valid_rep then rep = "yearly" end
+  return { enabled = en, year = y, month = m, day = d, repeat_id = rep, raw_date = ds }
+end
+
+local wrapped = load_wrapped_cfg()
+local last_ov_hb = 0
+local open_reset_step1 = false
+local open_reset_step2 = false
+
+local function save_wrapped_cfg()
+  wrapped.day = math.min(wrapped.day, days_in_month(wrapped.year, wrapped.month))
+  local ds = string.format("%04d-%02d-%02d", wrapped.year, wrapped.month, wrapped.day)
+  wrapped.raw_date = ds
+  r.SetExtState(SECTION, "wrapped_enabled", wrapped.enabled and "1" or "0", true)
+  r.SetExtState(SECTION, "wrapped_date", ds, true)
+  r.SetExtState(SECTION, "wrapped_repeat", wrapped.repeat_id, true)
+end
+
 local function refresh_data(reload_installed)
   db = load_db()
   if reload_installed then installed = load_installed_fx() end
   stats = build_stats(db, installed, period_idx)
+end
+
+local function total_reset()
+  os.remove(DATA_PATH)
+  os.remove(LEGACY_DATA_PATH)
+  local seq = tostring(os.time()) .. "_" .. tostring(math.floor(r.time_precise() * 1000))
+  r.SetExtState(SECTION, "reset_seq", seq, false)
+  r.SetExtState(SECTION, "db_rev", "reset_" .. seq, false)
+  last_rev = "reset_" .. seq
+  refresh_data(false)
 end
 
 local function tracker_running()
@@ -494,6 +646,80 @@ local function draw_recap()
     stats.fav_vendor_n > 0 and string.format("%d commits", stats.fav_vendor_n) or "—", C.Warn)
 
   r.ImGui_SetCursorScreenPos(ctx, sx, sy2 + L.card_h + 12)
+
+  -- Reaper Wrapped auto-popup schedule
+  r.ImGui_SeparatorText(ctx, "Reaper Wrapped")
+  local ch_en, v_en = r.ImGui_Checkbox(ctx, "Auto-open##wrap_en", wrapped.enabled)
+  if ch_en then wrapped.enabled = v_en; save_wrapped_cfg() end
+
+  r.ImGui_SameLine(ctx)
+  r.ImGui_SetNextItemWidth(ctx, 72)
+  if r.ImGui_BeginCombo(ctx, "##wrap_m", MONTHS[wrapped.month] or "Dec") then
+    for mi, ml in ipairs(MONTHS) do
+      if r.ImGui_Selectable(ctx, ml, wrapped.month == mi) then
+        wrapped.month = mi
+        save_wrapped_cfg()
+      end
+    end
+    r.ImGui_EndCombo(ctx)
+  end
+
+  r.ImGui_SameLine(ctx)
+  local max_d = days_in_month(wrapped.year, wrapped.month)
+  r.ImGui_SetNextItemWidth(ctx, 56)
+  if r.ImGui_BeginCombo(ctx, "##wrap_d", string.format("%02d", wrapped.day)) then
+    for di = 1, max_d do
+      if r.ImGui_Selectable(ctx, string.format("%02d", di), wrapped.day == di) then
+        wrapped.day = di
+        save_wrapped_cfg()
+      end
+    end
+    r.ImGui_EndCombo(ctx)
+  end
+
+  r.ImGui_SameLine(ctx)
+  local cur_y = tonumber(os.date("%Y")) or 2026
+  local min_y = math.min(cur_y, wrapped.year)
+  r.ImGui_SetNextItemWidth(ctx, 72)
+  if r.ImGui_BeginCombo(ctx, "##wrap_y", tostring(wrapped.year)) then
+    for yi = min_y, cur_y + 5 do
+      if r.ImGui_Selectable(ctx, tostring(yi), wrapped.year == yi) then
+        wrapped.year = yi
+        save_wrapped_cfg()
+      end
+    end
+    r.ImGui_EndCombo(ctx)
+  end
+
+  r.ImGui_SameLine(ctx)
+  local rep_label = "Yearly"
+  for _, rp in ipairs(REPEATS) do
+    if rp.id == wrapped.repeat_id then rep_label = rp.label break end
+  end
+  r.ImGui_SetNextItemWidth(ctx, 104)
+  if r.ImGui_BeginCombo(ctx, "##wrap_rep", rep_label) then
+    for _, rp in ipairs(REPEATS) do
+      if r.ImGui_Selectable(ctx, rp.label, wrapped.repeat_id == rp.id) then
+        wrapped.repeat_id = rp.id
+        save_wrapped_cfg()
+      end
+    end
+    r.ImGui_EndCombo(ctx)
+  end
+
+  r.ImGui_SameLine(ctx)
+  if wrapped.enabled then
+    local next_s = string.format("%04d-%02d-%02d", wrapped.year, wrapped.month, wrapped.day)
+    if tracker_running() then
+      r.ImGui_TextColored(ctx, C.Accent, "Next: " .. next_s .. " (" .. rep_label .. ")")
+    else
+      r.ImGui_TextColored(ctx, C.Warn, "Next: " .. next_s .. " — start Tracker to auto-open")
+    end
+  else
+    r.ImGui_TextColored(ctx, C.TextDim, "Scheduled auto-popup is off")
+  end
+
+  r.ImGui_Spacing(ctx)
 
   -- Top 10 Shipped Plugins bar chart
   r.ImGui_SeparatorText(ctx, "Top Shipped Plugins")
@@ -738,6 +964,19 @@ end
 local VIEWS = { "Recap", "Plugins", "Trends", "Chains & Overlap" }
 
 local function frame()
+  -- Heartbeat so ReaStats_Tracker won't double-open Overview on schedule
+  local t = r.time_precise()
+  if t - last_ov_hb >= 2.0 then
+    last_ov_hb = t
+    r.SetExtState(SECTION, "overview_hb", tostring(t), false)
+    -- Sync if Tracker just fired and advanced the date / disabled once-schedule
+    local ext_en = r.GetExtState(SECTION, "wrapped_enabled") == "1"
+    local ext_d = r.GetExtState(SECTION, "wrapped_date")
+    if ext_en ~= wrapped.enabled or (ext_d ~= "" and ext_d ~= wrapped.raw_date) then
+      wrapped = load_wrapped_cfg()
+    end
+  end
+
   -- Auto-reload if tracker flushed new data
   local rev = r.GetExtState(SECTION, "db_rev")
   if rev ~= last_rev then
@@ -747,7 +986,7 @@ local function frame()
 
   local nv, nc = push_theme(ctx)
   r.ImGui_SetNextWindowSize(ctx, 840, 560, r.ImGui_Cond_FirstUseEver())
-  local visible, open = r.ImGui_Begin(ctx, "ReaStats Overview v1.0.0", true)
+  local visible, open = r.ImGui_Begin(ctx, "ReaStats Overview v1.0.5", true)
   if visible then
     -- Top bar: flat view switcher buttons + period selector + tracker status (DESIGN_DOC.md §4, §6)
     for i, label in ipairs(VIEWS) do
@@ -771,10 +1010,10 @@ local function frame()
       if active then r.ImGui_PopStyleColor(ctx, 1) end
     end
 
-    -- Right-aligned tracker status + refresh
+    -- Right-aligned tracker status + refresh + reset
     local running = tracker_running()
     local status_txt = running and "Tracker: ON" or "Tracker: OFF"
-    local right_w = r.ImGui_CalcTextSize(ctx, status_txt) + 74
+    local right_w = r.ImGui_CalcTextSize(ctx, status_txt) + 132
     local avail = r.ImGui_GetContentRegionAvail(ctx)
     if avail > right_w then
       r.ImGui_SameLine(ctx)
@@ -784,6 +1023,56 @@ local function frame()
     r.ImGui_TextColored(ctx, running and C.Good or C.Warn, status_txt)
     r.ImGui_SameLine(ctx)
     if r.ImGui_Button(ctx, "Refresh") then refresh_data(true) end
+    r.ImGui_SameLine(ctx)
+    r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x5A2528FF)
+    r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x7A3236FF)
+    if r.ImGui_Button(ctx, "Reset") then open_reset_step1 = true end
+    r.ImGui_PopStyleColor(ctx, 2)
+
+    -- Two-step total reset confirmation modals (DESIGN_DOC.md §4)
+    if open_reset_step1 then
+      r.ImGui_OpenPopup(ctx, "Reset ReaStats?##rs_rst1")
+      open_reset_step1 = false
+    end
+    local cx, cy = r.ImGui_Viewport_GetCenter(r.ImGui_GetWindowViewport(ctx))
+    r.ImGui_SetNextWindowPos(ctx, cx, cy, r.ImGui_Cond_Appearing(), 0.5, 0.5)
+    if r.ImGui_BeginPopupModal(ctx, "Reset ReaStats?##rs_rst1", nil, r.ImGui_WindowFlags_AlwaysAutoResize()) then
+      r.ImGui_Text(ctx, "This will permanently delete all tracked render and plugin stats.")
+      r.ImGui_TextColored(ctx, C.TextDim, DATA_PATH)
+      r.ImGui_Spacing(ctx)
+      if r.ImGui_Button(ctx, "Cancel", 110, 0) then r.ImGui_CloseCurrentPopup(ctx) end
+      r.ImGui_SetItemDefaultFocus(ctx)
+      r.ImGui_SameLine(ctx)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x8A3236FF)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), C.Bad)
+      if r.ImGui_Button(ctx, "Continue...", 110, 0) then
+        open_reset_step2 = true
+        r.ImGui_CloseCurrentPopup(ctx)
+      end
+      r.ImGui_PopStyleColor(ctx, 2)
+      r.ImGui_EndPopup(ctx)
+    end
+
+    if open_reset_step2 then
+      r.ImGui_OpenPopup(ctx, "Final Confirmation##rs_rst2")
+      open_reset_step2 = false
+    end
+    r.ImGui_SetNextWindowPos(ctx, cx, cy, r.ImGui_Cond_Appearing(), 0.5, 0.5)
+    if r.ImGui_BeginPopupModal(ctx, "Final Confirmation##rs_rst2", nil, r.ImGui_WindowFlags_AlwaysAutoResize()) then
+      r.ImGui_TextColored(ctx, C.Bad, "Are you absolutely sure? This cannot be undone.")
+      r.ImGui_Spacing(ctx)
+      if r.ImGui_Button(ctx, "Cancel", 120, 0) then r.ImGui_CloseCurrentPopup(ctx) end
+      r.ImGui_SetItemDefaultFocus(ctx)
+      r.ImGui_SameLine(ctx)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x8A3236FF)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), C.Bad)
+      if r.ImGui_Button(ctx, "Delete All Stats", 130, 0) then
+        total_reset()
+        r.ImGui_CloseCurrentPopup(ctx)
+      end
+      r.ImGui_PopStyleColor(ctx, 2)
+      r.ImGui_EndPopup(ctx)
+    end
 
     r.ImGui_Separator(ctx)
     r.ImGui_Spacing(ctx)
@@ -808,7 +1097,15 @@ local function frame()
   r.ImGui_PopStyleColor(ctx, nc)
   r.ImGui_PopStyleVar(ctx, nv)
 
-  if open then r.defer(frame) end
+  if open then
+    r.defer(frame)
+  else
+    r.SetExtState(SECTION, "overview_hb", "0", false)
+  end
 end
+
+r.atexit(function()
+  r.SetExtState(SECTION, "overview_hb", "0", false)
+end)
 
 r.defer(frame)
