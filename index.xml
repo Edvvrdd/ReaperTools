@@ -6,6 +6,10 @@
         <description>Multiband rig manager. Select a track and run: it becomes the rig parent with 2-6 band folders (each with a LP/BP/HP filter) and sample-bucket tracks. Linked crossover frequency and overlap, filter response plot, per-band level/gain/mute/solo, bucket counters, and a picker for your own visualizer plugin. Requires ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="2.0.1" author="Ed" time="2026-12-13T18:13:23Z">
+        <changelog><![CDATA[Added undo blocks/state changes for mute, solo, rename, band gain, and crossover/overlap edits and resets; sync crossover sliders after undo/redo; wrap undo blocks in pcall.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaBlender.lua</source>
+      </version>
       <version name="2.0.0" author="Ed" time="2026-11-29T15:00:00Z">
         <changelog><![CDATA[Replaces the old suite (1.0.x, whoosh built in). Multiband rig manager: bands + sample buckets on the selected track, linked crossover frequency/overlap, filter response plot, per-band level, bucket counters, visualizer picker, tear down on close.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaBlender.lua</source>
@@ -26,6 +30,10 @@
         <description>Whoosh envelope tool: select any track with a valid time selection, shape a Volume + Pan curve in a small window, and write it as native track envelopes. When a folder track is selected, also adds the QikWhoosh Granulator JSFX to its first-layer child tracks. Requires ReaImGui.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="2.2.0" author="Ed" time="2026-12-13T18:13:23Z">
+        <changelog><![CDATA[Added per-parameter ± randomization sliders in Granulator Options; added Apply Trim Only button (Trim Volume without Pan); added 5 ms neutral edge breakpoints outside the time selection; wrapped undo blocks in pcall.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
+      </version>
       <version name="2.1.1" author="Ed" time="2026-12-07T19:38:00Z">
         <changelog><![CDATA[Removed folder-track requirement: Volume and Pan envelopes now write to any selected track with a valid time selection. Granulator actions remain available when a folder track with child tracks is selected.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/QikWhoosh.lua</source>
@@ -62,6 +70,10 @@
         <description>Turns a REAPER audio item into a haptic feedback curve and exports it for Unreal (CSV), Unity (AnimationCurve JSON) or Godot 4 (.tres)</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="1.1.0" author="Ed" time="2026-12-13T18:13:23Z">
+        <changelog><![CDATA[Added analysis-only LP/HP/BP filter with cutoff slider; split Preview Pad into Preview Low (left/heavy motor) and Preview High (right/light motor); reworked layout around the curve editor with vertical Resolution/Gain sliders, top Filter bar, bottom Duration slider, and Format toggle next to Export.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaHaptics.lua</source>
+      </version>
       <version name="1.0.4" author="Ed" time="2026-11-28T23:50:00Z">
         <changelog><![CDATA[UI rework: single palette, arithmetic layout, top control row, one full-width Export button under the plot, fixed two-line status footer.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaHaptics.lua</source>
@@ -84,6 +96,14 @@
         <description>Thin handler for the bundled LICEcap (v1.32 patched: global hotkey, zero preroll, no Save dialog, fast LCF compression; GPL, patch and build script in ReaCap/source). Arm it, frame the area in LICEcap, then press your hotkey from any window to start/stop recording. Supports clip title/title frame, elapsed time, mouse clicks, auto-stop, and configurable FPS. Auto-imports the .lcf clip onto the selected track at the edit cursor and advances the cursor. Requires ReaImGui and js_ReaScriptAPI.</description>
         <link rel="website">https://github.com/Edvvrdd/ReaperTools</link>
       </metadata>
+      <version name="1.1.1" author="Ed" time="2026-12-13T18:13:23Z">
+        <changelog><![CDATA[Added readable key names for modifiers, arrows, media keys, and punctuation; wrapped clip import in PreventUIRefresh + pcall so undo blocks always close cleanly.]]></changelog>
+        <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap.lua</source>
+        <source file="ReaCap/licecap.exe">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/licecap.exe</source>
+        <source file="ReaCap/source/licecap-silent.patch">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/source/licecap-silent.patch</source>
+        <source file="ReaCap/source/build.bat">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/source/build.bat</source>
+        <source file="ReaCap/LICEcap-license.txt">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap/LICEcap-license.txt</source>
+      </version>
       <version name="1.1.0" author="Ed" time="2026-12-08T22:10:00Z">
         <changelog><![CDATA[Added global marker hotkey (recorded via patched LICEcap into licecap_markers.txt and applied on import as "<title> 1", "<title> 2", ...); automatically drops a "<title>" project marker at the start of each imported clip.]]></changelog>
         <source main="main">https://raw.githubusercontent.com/Edvvrdd/ReaperTools/main/ReaCap.lua</source>

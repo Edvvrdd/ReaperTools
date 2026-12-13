@@ -1,6 +1,6 @@
 -- @description ReaHaptics
 -- @author Ed
--- @version 1.0.4
+-- @version 1.1.0
 -- @provides [main] .
 -- @about
 --   # ReaHaptics — Haptic Curve Generator
@@ -22,6 +22,10 @@
 --   Requires ReaImGui (install via ReaPack). js_ReaScriptAPI is optional
 --   (native save dialog).
 -- @changelog
+--   v1.1.0
+--   - Added analysis-only Low-Pass / High-Pass / Band-Pass filter with cutoff slider (never modifies REAPER audio).
+--   - Split Preview Pad into Preview Low (left/heavy motor) and Preview High (right/light motor).
+--   - Reworked layout around the curve editor: Rescan/Nudge/Preview Low/Preview High at top; filter above, vertical Resolution (left) and Gain (right), Duration below; Format selector next to Export.
 --   v1.0.4
 --   - Ported from the gfx canvas to ReaImGui: real window chrome, real
 --     widgets, plot drawn into the window DrawList
@@ -70,6 +74,34 @@ function M.render_godot(points)
     n(tmax), table.concat(buf, ", "), #points)
 end
 
+-- 2nd-order biquad (analysis-only; never touches REAPER audio).
+-- kind: "lp" | "hp" | "bp" (constant-0dB-peak bandpass, Q = 1/sqrt(2)).
+function M.biquad(kind, fc, sr)
+  local w0 = 2 * math.pi * M.clamp(fc, 1, sr * 0.49) / sr
+  local cw, sw = math.cos(w0), math.sin(w0)
+  local alpha = sw / math.sqrt(2)
+  local a0 = 1 + alpha
+  local b0, b1, b2
+  if kind == "lp" then
+    b0, b1, b2 = (1 - cw) * 0.5, 1 - cw, (1 - cw) * 0.5
+  elseif kind == "hp" then
+    b0, b1, b2 = (1 + cw) * 0.5, -(1 + cw), (1 + cw) * 0.5
+  else
+    b0, b1, b2 = alpha, 0, -alpha
+  end
+  return {
+    b0 = b0 / a0, b1 = b1 / a0, b2 = b2 / a0,
+    a1 = (-2 * cw) / a0, a2 = (1 - alpha) / a0,
+    x1 = 0, x2 = 0, y1 = 0, y2 = 0,
+  }
+end
+
+function M.biquad_step(f, x)
+  local y = f.b0 * x + f.b1 * f.x1 + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2
+  f.x2, f.x1, f.y2, f.y1 = f.x1, x, f.y1, y
+  return y
+end
+
 -- Outside REAPER this module just returns the renderers (for ReaHaptics_test.lua).
 if not reaper then return M end
 
@@ -88,6 +120,15 @@ local ctx = r.ImGui_CreateContext("ReaHaptics")
 
 local IS_WIN = r.GetOS():find("Win") ~= nil
 local rate = 60 -- Hz, standard for responsive haptics
+local F_MIN, F_MAX = 20, 20000
+local FILTER_MODES = {
+  { id = "off", label = "Filter: Off" },
+  { id = "lp",  label = "Filter: LP"  },
+  { id = "hp",  label = "Filter: HP"  },
+  { id = "bp",  label = "Filter: BP"  },
+}
+local flt_mode = 1
+local flt_hz = 1000 -- analysis filter cutoff (Hz)
 
 local function show_err(msg) reaper.ShowMessageBox(msg, "ReaHaptics", 0) end
 
@@ -105,15 +146,31 @@ local function sample_points(take, hz)
   local window = math.max(1, math.floor(sr * step))
   local buffer = reaper.new_array(window * nch)
 
+  local mode_id = FILTER_MODES[flt_mode].id
+  local flt_ch = {}
+  if mode_id ~= "off" then
+    for c = 1, nch do flt_ch[c] = M.biquad(mode_id, flt_hz, sr) end
+  end
+
   local points = {}
   for i = 0, total do
     local t = i * step
     buffer.clear()
     reaper.GetAudioAccessorSamples(accessor, sr, nch, t, window, buffer)
     local peak = 0
-    for _, s in ipairs(buffer.table()) do
-      local a = s < 0 and -s or s
-      if a > peak then peak = a end
+    local samples = buffer.table()
+    if mode_id ~= "off" then
+      for idx = 1, #samples do
+        local c = (idx - 1) % nch + 1
+        local s = M.biquad_step(flt_ch[c], samples[idx])
+        local a = s < 0 and -s or s
+        if a > peak then peak = a end
+      end
+    else
+      for _, s in ipairs(samples) do
+        local a = s < 0 and -s or s
+        if a > peak then peak = a end
+      end
     end
     points[#points + 1] = { t = t, v = M.clamp(peak, 0, 1) }
   end
@@ -218,7 +275,7 @@ end
 -- ── Audio helpers (unchanged logic) ──
 
 local PAD_PS1 = [[
-param([string]$DataFile)
+param([string]$DataFile, [string]$Motor = "both")
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -258,8 +315,8 @@ try {
     $f = if ($dt -gt 0) { [Math]::Min(1, [Math]::Max(0, ($t - $p0.t) / $dt)) } else { 0 }
     $v = $p0.v + ($p1.v - $p0.v) * $f
     $spd = [uint16]([Math]::Round([Math]::Min(1, [Math]::Max(0, $v)) * 65535))
-    $vib.wLeftMotorSpeed = $spd
-    $vib.wRightMotorSpeed = $spd
+    $vib.wLeftMotorSpeed = if ($Motor -ne "high") { $spd } else { 0 }
+    $vib.wRightMotorSpeed = if ($Motor -ne "low") { $spd } else { 0 }
     [void][XInputPad]::XInputSetState([uint32]$idx, [ref]$vib)
     Start-Sleep -Milliseconds 16
   }
@@ -269,7 +326,7 @@ try {
 }
 ]]
 
-local function preview_pad()
+local function preview_pad(motor)
   if not IS_WIN then
     return show_err("Gamepad preview is currently Windows-only (XInput).")
   end
@@ -288,8 +345,8 @@ local function preview_pad()
   pf:close()
 
   reaper.ExecProcess(
-    string.format('powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s" "%s"',
-      ps1_path, data_path),
+    string.format('powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s" "%s" "%s"',
+      ps1_path, data_path, motor or "both"),
     -1
   )
 end
@@ -456,19 +513,12 @@ local function handle_plot_input()
   end
 end
 
-local function draw_plot()
-  local avail_w = r.ImGui_GetContentRegionAvail(ctx)
-
-  -- reserve the canvas, then place the plot inside the item we just created
-  -- both mouse buttons: right-click adds/deletes points
-  -- plot fills the window height left over by the footer (3 text lines + button + spacing)
-  local _, avail_h = r.ImGui_GetContentRegionAvail(ctx)
-  local plot_h = math.max(120, avail_h - EXPORT_H - 3 * r.ImGui_GetTextLineHeightWithSpacing(ctx) - 30)
+local function draw_plot(plot_w, plot_h)
   PLOT.h = plot_h - 22 -- axis labels live in the bottom 22px of the item
-  r.ImGui_InvisibleButton(ctx, "##plot", avail_w, plot_h,
+  r.ImGui_InvisibleButton(ctx, "##plot", plot_w, plot_h,
     r.ImGui_ButtonFlags_MouseButtonLeft() | r.ImGui_ButtonFlags_MouseButtonRight())
   local x0, y0 = r.ImGui_GetItemRectMin(ctx)
-  PLOT.x, PLOT.y, PLOT.w = x0 + 54, y0, avail_w - 70
+  PLOT.x, PLOT.y, PLOT.w = x0 + 34, y0, plot_w - 42
 
   local dl = r.ImGui_GetWindowDrawList(ctx)
   r.ImGui_DrawList_AddRectFilled(dl, PLOT.x, PLOT.y, PLOT.x + PLOT.w, PLOT.y + PLOT.h, C.PlotBg, 0)
@@ -478,8 +528,8 @@ local function draw_plot()
     r.ImGui_DrawList_AddLine(dl, PLOT.x, gy, PLOT.x + PLOT.w, gy, C.Grid, 1)
   end
 
-  r.ImGui_DrawList_AddText(dl, x0 + 8, PLOT.y - 6, C.Text, "1.0")
-  r.ImGui_DrawList_AddText(dl, x0 + 8, PLOT.y + PLOT.h - 8, C.Text, "0.0")
+  r.ImGui_DrawList_AddText(dl, x0 + 4, PLOT.y - 6, C.Text, "1.0")
+  r.ImGui_DrawList_AddText(dl, x0 + 4, PLOT.y + PLOT.h - 8, C.Text, "0.0")
   r.ImGui_DrawList_AddText(dl, PLOT.x, PLOT.y + PLOT.h + 6, C.Text, "0s")
   local dur_lbl = n(duration) .. "s"
   local tw = r.ImGui_CalcTextSize(ctx, dur_lbl)
@@ -508,44 +558,83 @@ end
 
 -- ── Panels ──
 
+local VSLIDER_W = 46
+local FILTER_BTN_W = 100
+local FMT_BTN_W = 160
+
 local function panel_controls()
+  -- DESIGN_DOC.md §2: four equal action buttons in execution order
   local bw = (r.ImGui_GetContentRegionAvail(ctx) - 24) / 4
-
-  if r.ImGui_Button(ctx, "Format: " .. FORMATS[fmt].name, bw, 30) then fmt = fmt % #FORMATS + 1 end
+  if r.ImGui_Button(ctx, "Rescan", bw, 30) then resample() end
   r.ImGui_SameLine(ctx)
-  if r.ImGui_Button(ctx, "Rescan audio", bw, 30) then resample() end
+  if r.ImGui_Button(ctx, sel_n > 0 and "Nudge Selected" or "Nudge", bw, 30) then nudge_points() end
   r.ImGui_SameLine(ctx)
-  if r.ImGui_Button(ctx, sel_n > 0 and "Nudge selected" or "Nudge", bw, 30) then nudge_points() end
+  if r.ImGui_Button(ctx, "Preview Low", bw, 30) then preview_pad("low") end
   r.ImGui_SameLine(ctx)
-  if r.ImGui_Button(ctx, "Preview Pad", bw, 30) then preview_pad() end
+  if r.ImGui_Button(ctx, "Preview High", bw, 30) then preview_pad("high") end
+end
 
-  r.ImGui_Spacing(ctx)
+local function panel_editor()
+  local avail_w, avail_h = r.ImGui_GetContentRegionAvail(ctx)
+  local frame_h = r.ImGui_GetFrameHeightWithSpacing(ctx)
+  local line_h = r.ImGui_GetTextLineHeightWithSpacing(ctx)
+  local footer_h = EXPORT_H + 3 * line_h + 26
+  local plot_h = math.max(120, avail_h - footer_h - frame_h * 2)
+  local plot_w = math.max(160, avail_w - VSLIDER_W * 2 - 16)
 
-  -- DESIGN_DOC.md §2: three equal slider columns from arithmetic
-  local sw = (r.ImGui_GetContentRegionAvail(ctx) - 24) / 3
-  -- SliderDouble returns (changed, value). Rate only resamples on release.
-  r.ImGui_SetNextItemWidth(ctx, sw)
-  local ch_rate, v_rate = r.ImGui_SliderDouble(ctx, "##rate", rate, 5, 240, "Resolution %.0f Hz")
+  -- Top bar: filter cutoff slider + filter mode toggle on top-right (DESIGN_DOC.md §2 & §4)
+  local mode = FILTER_MODES[flt_mode]
+  r.ImGui_BeginDisabled(ctx, mode.id == "off")
+  r.ImGui_SetNextItemWidth(ctx, avail_w - FILTER_BTN_W - 8)
+  local flt_fmt = mode.id == "off" and "Cutoff: Off" or (mode.label .. "   %.0f Hz")
+  local ch_f, v_f = r.ImGui_SliderDouble(ctx, "##flt", flt_hz, F_MIN, F_MAX, flt_fmt,
+    r.ImGui_SliderFlags_Logarithmic())
+  if r.ImGui_IsItemClicked(ctx, 1) then flt_hz = 1000; resample() end
+  if ch_f then flt_hz = v_f end
+  if r.ImGui_IsItemDeactivatedAfterEdit(ctx) then resample() end
+  r.ImGui_EndDisabled(ctx)
+  r.ImGui_SameLine(ctx)
+  if r.ImGui_Button(ctx, mode.label, FILTER_BTN_W, 0) then
+    flt_mode = flt_mode % #FILTER_MODES + 1
+    resample()
+  end
+
+  -- Middle row: Resolution (left VSlider) | Plot | Gain (right VSlider)
+  local ch_rate, v_rate = r.ImGui_VSliderDouble(ctx, "##rate", VSLIDER_W, plot_h, rate, 5, 240, "Res\n%.0f\nHz")
+  if r.ImGui_IsItemClicked(ctx, 1) then rate = 60; resample() end
   if ch_rate then rate = math.floor(v_rate + 0.5) end
-  if r.ImGui_IsItemDeactivatedAfterEdit(ctx) then resample() end -- once on release, not per tick
+  if r.ImGui_IsItemDeactivatedAfterEdit(ctx) then resample() end
+
   r.ImGui_SameLine(ctx)
-  r.ImGui_SetNextItemWidth(ctx, sw)
-  local ch_dur, v_dur = r.ImGui_SliderDouble(ctx, "##dur", duration, item_len * 0.25, item_len * 4, "Duration %.2f s")
-  if ch_dur then set_duration(v_dur) end
+  draw_plot(plot_w, plot_h)
+
   r.ImGui_SameLine(ctx)
-  r.ImGui_SetNextItemWidth(ctx, sw)
-  local ch_gain, v_gain = r.ImGui_SliderDouble(ctx, "##gain", gain, 0.05, 2, "Gain %.2f x")
+  local ch_gain, v_gain = r.ImGui_VSliderDouble(ctx, "##gain", VSLIDER_W, plot_h, gain, 0.05, 2, "Gain\n%.2fx")
+  if r.ImGui_IsItemClicked(ctx, 1) then set_gain(1) end
   if ch_gain then set_gain(v_gain) end
+
+  -- Bottom bar: Duration slider spanning full width
+  r.ImGui_SetNextItemWidth(ctx, -1)
+  local ch_dur, v_dur = r.ImGui_SliderDouble(ctx, "##dur", duration, item_len * 0.25, item_len * 4, "Duration %.2f s")
+  if r.ImGui_IsItemClicked(ctx, 1) then set_duration(item_len) end
+  if ch_dur then set_duration(v_dur) end
 end
 
 local function panel_footer()
   local f = FORMATS[fmt]
   r.ImGui_TextDisabled(ctx, "Saves " .. f.file .. "  ·  " .. f.ext)
 
-  if r.ImGui_Button(ctx, "Export " .. f.name, -1, EXPORT_H) then do_export() end
+  local avail_w = r.ImGui_GetContentRegionAvail(ctx)
+  if r.ImGui_Button(ctx, f.name, FMT_BTN_W, EXPORT_H) then fmt = fmt % #FORMATS + 1 end
+  r.ImGui_SameLine(ctx)
+  if r.ImGui_Button(ctx, "Export " .. f.name, avail_w - FMT_BTN_W - 8, EXPORT_H) then do_export() end
 
   -- DESIGN_DOC.md §3: two fixed footer lines, both always present
   local status = string.format("%d points @ %d Hz", #points, rate)
+  local mode = FILTER_MODES[flt_mode]
+  if mode.id ~= "off" then
+    status = status .. string.format("  ·  %s %.0f Hz", mode.id:upper(), flt_hz)
+  end
   if sel_n > 0 then status = status .. string.format("  ·  %d selected", sel_n) end
   if hover_idx and points[hover_idx] then
     status = status .. string.format("  ·  t=%ss  v=%s", n(points[hover_idx].t), n(points[hover_idx].v))
@@ -559,12 +648,12 @@ local function loop()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
   r.ImGui_SetNextWindowSizeConstraints(ctx, 560, 420, 4000, 4000)
   push_theme()
-  local vis, o = r.ImGui_Begin(ctx, "ReaHaptics v1.0.4", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, o = r.ImGui_Begin(ctx, "ReaHaptics v1.1.0", true, r.ImGui_WindowFlags_NoCollapse())
 
   if vis then
     panel_controls()
     r.ImGui_Separator(ctx)
-    draw_plot()
+    panel_editor()
     r.ImGui_Separator(ctx)
     panel_footer()
     if r.ImGui_IsWindowFocused(ctx) and r.ImGui_IsKeyPressed(ctx, r.ImGui_Key_Escape()) then o = false end

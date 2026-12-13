@@ -1,6 +1,6 @@
 -- @description QikWhoosh
 -- @author Ed
--- @version 2.1.1
+-- @version 2.2.0
 -- @provides [main] .
 -- [effect] SoundDesignTools/QikWhoosh.jsfx
 -- @about
@@ -16,6 +16,11 @@
 --
 --   Requires ReaImGui.
 -- @changelog
+--   v2.2.0
+--   - Added per-parameter ± randomization sliders in Granulator Options (right-click any slider to reset).
+--   - Added Apply Trim Only button (writes Trim Volume envelope without Pan).
+--   - Added 5 ms neutral edge breakpoints outside the time selection for Volume and Pan envelopes.
+--   - Wrapped undo blocks in pcall so UI refresh/undo state always closes cleanly.
 --   v2.1.1
 --   - Removed folder-track requirement: Volume and Pan envelopes now write to
 --     any selected track as long as a valid time selection exists.
@@ -69,9 +74,10 @@ local G = {
   { "g_buf",     "Buffer Length",   0.1, 10,  2,   "%.1f s" },
   { "g_gain",    "Gain",            -24, 12,  0,   "%.1f dB" },
 }
-for _, g in ipairs(G) do D[g[1]] = g[5] end
+for _, g in ipairs(G) do D[g[1]] = g[5]; D[g[1] .. "_dev"] = 0 end
 local S = {}
 for k, v in pairs(D) do S[k] = tonumber(r.GetExtState(SECTION, "v2_" .. k)) or v end
+math.randomseed(math.floor(r.time_precise() * 1000))
 
 local ctx = r.ImGui_CreateContext("QikWhoosh")
 local status = ""
@@ -112,11 +118,12 @@ end
 local function with_undo(label, fn)
   r.Undo_BeginBlock()
   r.PreventUIRefresh(1)
-  fn()
+  local ok, err = pcall(fn)
   r.PreventUIRefresh(-1)
   r.TrackList_AdjustWindows(false)
   r.UpdateArrange()
   r.Undo_EndBlock("QikWhoosh: " .. label, -1)
+  if not ok then error(err, 0) end
 end
 
 local function has_granulator(tr)
@@ -127,7 +134,11 @@ local function has_granulator(tr)
 end
 
 local function set_params(tr, fx)
-  for i, g in ipairs(G) do r.TrackFX_SetParam(tr, fx, i - 1, S[g[1]]) end
+  for i, g in ipairs(G) do
+    local dev = S[g[1] .. "_dev"]
+    local v = dev > 0 and clamp(S[g[1]] + (math.random() * 2 - 1) * dev, g[3], g[4]) or S[g[1]]
+    r.TrackFX_SetParam(tr, fx, i - 1, v)
+  end
 end
 
 local function apply_to_children()
@@ -188,8 +199,13 @@ local function shape(t, floor_v, peak_v, end_v)
   return peak_v
 end
 
-local function write_env(env, v_floor, v_peak, v_end, t0, t1)
-  r.DeleteEnvelopePointRange(env, t0 - 0.001, t1 + 0.001)
+local EDGE = 0.005 -- neutral breakpoint offset outside the time selection (s)
+
+local function write_env(env, v_floor, v_peak, v_end, v_neutral, t0, t1)
+  r.DeleteEnvelopePointRange(env, math.max(0, t0 - EDGE - 0.001), t1 + EDGE + 0.001)
+  if t0 > 0 then
+    r.InsertEnvelopePoint(env, math.max(0, t0 - EDGE), v_neutral, 0, 0, false, true)
+  end
   local ps, pe = peak_bounds()
   local ts, te = t0 + (t1 - t0) * ps, t0 + (t1 - t0) * pe
   r.InsertEnvelopePoint(env, t0, v_floor, 5, -S.attack, false, true)
@@ -199,7 +215,8 @@ local function write_env(env, v_floor, v_peak, v_end, t0, t1)
   else
     r.InsertEnvelopePoint(env, ts, v_peak, 5, S.release, false, true)
   end
-  r.InsertEnvelopePoint(env, t1, v_end, 5, 0, false, true)
+  r.InsertEnvelopePoint(env, t1, v_end, 0, 0, false, true)
+  r.InsertEnvelopePoint(env, t1 + EDGE, v_neutral, 0, 0, false, true)
   r.Envelope_SortPoints(env)
 end
 
@@ -214,28 +231,32 @@ local function get_env(tr, name, cmd)
   return env
 end
 
-local function apply_envelopes()
+local function apply_envelopes(trim_only)
   local tr = get_target()
   if not tr then status = "Select a track first." return end
   local t0, t1 = get_span()
   if not t0 then status = "Make a time selection first." return end
   local sel = {}
   for i = 0, r.CountSelectedTracks(0) - 1 do sel[#sel + 1] = r.GetSelectedTrack(0, i) end
-  with_undo("apply envelopes", function()
+  with_undo(trim_only and "apply trim volume" or "apply envelopes", function()
     r.SetMediaTrackInfo_Value(tr, "I_AUTOMODE", 1) -- read
-    local vol = get_env(tr, "Volume", 40406)
+    local vol = trim_only and get_env(tr, "Trim Volume", 42020) or get_env(tr, "Volume", 40406)
     if vol then
       -- point values are in the envelope's own scaling (fader scaling by default)
       local mode = r.GetEnvelopeScalingMode(vol)
       local top = r.ScaleToEnvelopeMode(mode, 10 ^ (S.peak_db / 20))
       local floor_db = math.min(S.min_db, S.peak_db - 6)
       local low = floor_db <= -59 and 0.0 or r.ScaleToEnvelopeMode(mode, 10 ^ (floor_db / 20))
-      write_env(vol, low, top, low, t0, t1)
+      local neutral = r.ScaleToEnvelopeMode(mode, 1.0)
+      write_env(vol, low, top, low, neutral, t0, t1)
     end
-    if S.pan0 ~= 0 or S.pan1 ~= 0 or r.GetTrackEnvelopeByName(tr, "Pan") then
+    if not trim_only and (S.pan0 ~= 0 or S.pan1 ~= 0 or r.GetTrackEnvelopeByName(tr, "Pan")) then
       local pan = get_env(tr, "Pan", 40407)
       if pan then -- straight line start -> end, optionally through center across the peak
-        r.DeleteEnvelopePointRange(pan, t0 - 0.001, t1 + 0.001)
+        r.DeleteEnvelopePointRange(pan, math.max(0, t0 - EDGE - 0.001), t1 + EDGE + 0.001)
+        if t0 > 0 then
+          r.InsertEnvelopePoint(pan, math.max(0, t0 - EDGE), 0, 0, 0, false, true)
+        end
         r.InsertEnvelopePoint(pan, t0, S.pan0, 0, 0, false, true)
         if S.pan_peak == 1 then
           local ps, pe = peak_bounds()
@@ -243,13 +264,15 @@ local function apply_envelopes()
           if pe > ps then r.InsertEnvelopePoint(pan, t0 + (t1 - t0) * pe, 0, 0, 0, false, true) end
         end
         r.InsertEnvelopePoint(pan, t1, S.pan1, 0, 0, false, true)
+        r.InsertEnvelopePoint(pan, t1 + EDGE, 0, 0, 0, false, true)
         r.Envelope_SortPoints(pan)
       end
     end
     r.SetOnlyTrackSelected(tr)
     for _, s in ipairs(sel) do if valid(s) then r.SetTrackSelected(s, true) end end
   end)
-  status = string.format("Envelopes written over %.2fs on %s.", t1 - t0, select(2, r.GetTrackName(tr)))
+  status = string.format("%s written over %.2fs on %s.",
+    trim_only and "Trim Volume" or "Envelopes", t1 - t0, select(2, r.GetTrackName(tr)))
 end
 
 ---------------------------------------------------------------------
@@ -448,14 +471,22 @@ end
 
 local show_opts = false
 local function panel_options(kids)
-  r.ImGui_SetNextWindowSize(ctx, 380, 340, r.ImGui_Cond_FirstUseEver())
+  r.ImGui_SetNextWindowSize(ctx, 460, 350, r.ImGui_Cond_FirstUseEver())
   local vis, o = r.ImGui_Begin(ctx, "Granulator Options##qw", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
+    local dev_w = 120
+    local val_w = r.ImGui_GetContentRegionAvail(ctx) - dev_w - L.gutter
     for _, g in ipairs(G) do
-      r.ImGui_SetNextItemWidth(ctx, -1)
+      local dk = g[1] .. "_dev"
+      r.ImGui_SetNextItemWidth(ctx, val_w)
       local ch, v = r.ImGui_SliderDouble(ctx, "##" .. g[1], S[g[1]], g[3], g[4], g[2] .. "   " .. g[6])
       if r.ImGui_IsItemClicked(ctx, 1) then S[g[1]] = D[g[1]]; save(g[1]) end
       if ch then S[g[1]] = v; save(g[1]) end
+      r.ImGui_SameLine(ctx)
+      r.ImGui_SetNextItemWidth(ctx, dev_w)
+      local chd, vd = r.ImGui_SliderDouble(ctx, "##" .. dk, S[dk], 0, (g[4] - g[3]) * 0.5, "± " .. g[6])
+      if r.ImGui_IsItemClicked(ctx, 1) then S[dk] = 0; save(dk) end
+      if chd then S[dk] = vd; save(dk) end
     end
     r.ImGui_BeginDisabled(ctx, #kids == 0)
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x2E7FB4FF)
@@ -463,7 +494,7 @@ local function panel_options(kids)
     if r.ImGui_Button(ctx, "Apply to Children", -1, L.apply_h) then todo = apply_to_children end
     r.ImGui_PopStyleColor(ctx, 2)
     r.ImGui_EndDisabled(ctx)
-    r.ImGui_TextDisabled(ctx, "New granulators also start with these values.")
+    r.ImGui_TextDisabled(ctx, "Right-click any slider to reset. ± randomizes each child on apply/add.")
     r.ImGui_End(ctx)
   end
   if not o then show_opts = false end
@@ -473,7 +504,7 @@ local function loop()
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
   r.ImGui_SetNextWindowSizeConstraints(ctx, 480, 600, 4000, 4000)
-  local vis, open = r.ImGui_Begin(ctx, "QikWhoosh v2.1.1", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, open = r.ImGui_Begin(ctx, "QikWhoosh v2.2.0", true, r.ImGui_WindowFlags_NoCollapse())
   local tr, kids = get_target()
   local t0, t1 = get_span()
   if vis then
@@ -507,10 +538,13 @@ local function loop()
     if on then r.ImGui_PopStyleColor(ctx) end
 
     r.ImGui_BeginDisabled(ctx, not tr or not t0)
+    local aw = (r.ImGui_GetContentRegionAvail(ctx) - L.gutter) / 2
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0x2E7FB4FF)
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0x3A97D4FF)
-    if r.ImGui_Button(ctx, "Apply Envelopes", -1, L.apply_h) then todo = apply_envelopes end
+    if r.ImGui_Button(ctx, "Apply Envelopes", aw, L.apply_h) then todo = function() apply_envelopes(false) end end
     r.ImGui_PopStyleColor(ctx, 2)
+    r.ImGui_SameLine(ctx)
+    if r.ImGui_Button(ctx, "Apply Trim Only", -1, L.apply_h) then todo = function() apply_envelopes(true) end end
     r.ImGui_EndDisabled(ctx)
     if status ~= "" then r.ImGui_TextWrapped(ctx, status) end
 

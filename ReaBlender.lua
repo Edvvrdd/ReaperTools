@@ -1,6 +1,6 @@
 -- @description ReaBlender
 -- @author Ed
--- @version 2.0.0
+-- @version 2.0.1
 -- @provides [main] .
 -- [effect] SoundDesignTools/ReaBlenderFilter.jsfx
 -- @about
@@ -20,6 +20,9 @@
 --
 --   Requires ReaImGui. Visualizer picker needs REAPER 7+.
 -- @changelog
+--   v2.0.1
+--   - Added undo blocks/state changes for mute, solo, rename, band gain, and crossover/overlap edits and resets.
+--   - Sync crossover sliders with project state after undo/redo; wrap undo blocks in pcall.
 --   v2.0.0
 --   - Multiband rig manager: bands + sample buckets on the selected track,
 --     linked crossover frequency/overlap, filter response plot, per-band
@@ -254,11 +257,12 @@ end
 local function with_undo(label, fn)
   r.Undo_BeginBlock()
   r.PreventUIRefresh(1)
-  fn()
+  local ok, err = pcall(fn)
   r.PreventUIRefresh(-1)
   r.TrackList_AdjustWindows(false)
   r.UpdateArrange()
   r.Undo_EndBlock("ReaBlender: " .. label, -1)
+  if not ok then error(err, 0) end
 end
 
 local function create_rig(p)
@@ -492,11 +496,15 @@ end
 local function mute_solo(tr, id)
   r.ImGui_TableSetColumnIndex(ctx, 4)
   if toggle_btn("M##m" .. id, r.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0, C.Warn) then
-    r.SetMediaTrackInfo_Value(tr, "B_MUTE", r.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0 and 0 or 1)
+    with_undo("toggle mute", function()
+      r.SetMediaTrackInfo_Value(tr, "B_MUTE", r.GetMediaTrackInfo_Value(tr, "B_MUTE") > 0 and 0 or 1)
+    end)
   end
   r.ImGui_TableSetColumnIndex(ctx, 5)
   if toggle_btn("S##s" .. id, r.GetMediaTrackInfo_Value(tr, "I_SOLO") > 0, C.ButtonActive) then
-    r.SetMediaTrackInfo_Value(tr, "I_SOLO", r.GetMediaTrackInfo_Value(tr, "I_SOLO") > 0 and 0 or 2)
+    with_undo("toggle solo", function()
+      r.SetMediaTrackInfo_Value(tr, "I_SOLO", r.GetMediaTrackInfo_Value(tr, "I_SOLO") > 0 and 0 or 2)
+    end)
   end
 end
 
@@ -514,13 +522,21 @@ local function panel_crossovers()
     r.ImGui_SameLine(ctx, lbl_w + 10)
     r.ImGui_SetNextItemWidth(ctx, sw)
     local chf, vf = r.ImGui_SliderDouble(ctx, "##xf" .. k, xf[k], 20, 20000, "%.0f Hz", r.ImGui_SliderFlags_Logarithmic())
-    if r.ImGui_IsItemClicked(ctx, 1) then xf[k] = clamp(DEF_XF[k] or 1000, lo, hi); chf = false; save_xover(); sync(rig) end
+    if r.ImGui_IsItemClicked(ctx, 1) then
+      with_undo("reset crossover", function() xf[k] = clamp(DEF_XF[k] or 1000, lo, hi); save_xover(); sync(rig) end)
+      chf = false
+    end
     if chf then xf[k] = clamp(vf, lo, hi); save_xover(); sync(rig) end
+    if r.ImGui_IsItemDeactivatedAfterEdit(ctx) then r.Undo_OnStateChangeEx2(0, "ReaBlender: edit crossover", -1, -1) end
     r.ImGui_SameLine(ctx)
     r.ImGui_SetNextItemWidth(ctx, sw)
     local chw, vw = r.ImGui_SliderDouble(ctx, "##xw" .. k, xw[k] * 100, 0, 100, "Overlap %.0f%%")
-    if r.ImGui_IsItemClicked(ctx, 1) then xw[k] = 0; chw = false; save_xover(); sync(rig) end
+    if r.ImGui_IsItemClicked(ctx, 1) then
+      with_undo("reset overlap", function() xw[k] = 0; save_xover(); sync(rig) end)
+      chw = false
+    end
     if chw then xw[k] = vw / 100; save_xover(); sync(rig) end
+    if r.ImGui_IsItemDeactivatedAfterEdit(ctx) then r.Undo_OnStateChangeEx2(0, "ReaBlender: edit overlap", -1, -1) end
   end
 end
 
@@ -617,8 +633,11 @@ local function band_row(bi, b)
   if fx >= 0 then
     r.ImGui_SetNextItemWidth(ctx, -1)
     local ch, v = r.ImGui_SliderDouble(ctx, "##gain" .. bi, r.TrackFX_GetParam(b.tr, fx, P_GAIN), -24, 24, "%.1f dB")
-    if r.ImGui_IsItemClicked(ctx, 1) then r.TrackFX_SetParam(b.tr, fx, P_GAIN, 0) end
+    if r.ImGui_IsItemClicked(ctx, 1) then
+      with_undo("reset band gain", function() r.TrackFX_SetParam(b.tr, fx, P_GAIN, 0) end)
+    end
     if ch then r.TrackFX_SetParam(b.tr, fx, P_GAIN, v) end
+    if r.ImGui_IsItemDeactivatedAfterEdit(ctx) then r.Undo_OnStateChangeEx2(0, "ReaBlender: band gain", -1, -1) end
   end
   mute_solo(b.tr, "b" .. bi)
 end
@@ -692,7 +711,11 @@ local function panel_rename()
     local ok = r.ImGui_Button(ctx, "OK", 80, 0) or enter
     r.ImGui_SameLine(ctx)
     local cancel = r.ImGui_Button(ctx, "Cancel", 80, 0)
-    if ok and valid(rename.tr) then r.GetSetMediaTrackInfo_String(rename.tr, "P_NAME", rename.buf, true) end
+    if ok and valid(rename.tr) then
+    with_undo("rename track", function()
+      r.GetSetMediaTrackInfo_String(rename.tr, "P_NAME", rename.buf, true)
+    end)
+  end
     if ok or cancel then r.ImGui_CloseCurrentPopup(ctx) end
     r.ImGui_EndPopup(ctx)
   end
@@ -769,14 +792,25 @@ local function loop()
   if sig ~= last_sig then -- structure changed (also covers undo/redo): repair + re-link
     last_sig = sig
     status = ""
-    load_xover(#rig.bands)
-    if #rig.bands > 0 then sync(rig) end
+    if #rig.bands > 0 then
+      load_xover(#rig.bands)
+      sync(rig)
+    else
+      xf, xw = {}, {}
+    end
+  else
+    -- keep crossover sliders in sync with project state after undo/redo of param edits
+    local cur_xf = csv_nums(get_ext(parent, EXT_XF))
+    local cur_xw = csv_nums(get_ext(parent, EXT_XW))
+    if #cur_xf == #xf then
+      for i = 1, #xf do xf[i] = cur_xf[i]; xw[i] = cur_xw[i] or 0 end
+    end
   end
 
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
   r.ImGui_SetNextWindowSizeConstraints(ctx, 520, 420, 4000, 4000)
-  local vis, o = r.ImGui_Begin(ctx, "ReaBlender v2.0.0", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, o = r.ImGui_Begin(ctx, "ReaBlender v2.0.1", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
     panel_header()
     panel_crossovers()

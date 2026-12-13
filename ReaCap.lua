@@ -1,6 +1,6 @@
 -- @description ReaCap
 -- @author Ed
--- @version 1.1.0
+-- @version 1.1.1
 -- @about
 --   # ReaCap — LICEcap handler
 --
@@ -13,6 +13,9 @@
 --   Requires ReaImGui and js_ReaScriptAPI (LICEcap window detection, hotkey capture).
 --   LICEcap: https://github.com/justinfrankel/licecap
 -- @changelog
+--   v1.1.1
+--   - Added readable key names for modifiers, arrows, media keys, and punctuation.
+--   - Wrapped clip import in PreventUIRefresh + pcall so undo blocks always close cleanly.
 --   v1.1.0
 --   - Added global marker hotkey: press while recording to log timestamps, applied on import as "<title> 1", "<title> 2", ...
 --   - Automatically drops a "<title>" project marker at the start of each imported clip.
@@ -85,8 +88,27 @@ end
 local function str(a, b) return type(b) == "string" and b or type(a) == "string" and a or "" end
 local function stopped() return str(r.JS_Window_GetTitle(hwnd, "")):find("[stopped]", 1, true) end
 
+local VK_NAMES = {
+  [0x08] = "Backspace", [0x09] = "Tab", [0x0C] = "Clear", [0x0D] = "Enter",
+  [0x10] = "Shift", [0x11] = "Ctrl", [0x12] = "Alt", [0x13] = "Pause", [0x14] = "Caps Lock",
+  [0x1B] = "Esc", [0x20] = "Space", [0x21] = "Page Up", [0x22] = "Page Down",
+  [0x23] = "End", [0x24] = "Home", [0x25] = "Left", [0x26] = "Up", [0x27] = "Right", [0x28] = "Down",
+  [0x2C] = "Print Screen", [0x2D] = "Insert", [0x2E] = "Delete",
+  [0x5B] = "LWin", [0x5C] = "RWin", [0x5D] = "Menu",
+  [0x6A] = "Num *", [0x6B] = "Num +", [0x6C] = "Num Sep", [0x6D] = "Num -", [0x6E] = "Num .", [0x6F] = "Num /",
+  [0x90] = "Num Lock", [0x91] = "Scroll Lock",
+  [0xA0] = "LShift", [0xA1] = "RShift", [0xA2] = "LCtrl", [0xA3] = "RCtrl", [0xA4] = "LAlt", [0xA5] = "RAlt",
+  [0xA6] = "Back", [0xA7] = "Forward", [0xA8] = "Refresh", [0xA9] = "Stop",
+  [0xAA] = "Search", [0xAB] = "Favorites", [0xAC] = "Home",
+  [0xAD] = "Vol Mute", [0xAE] = "Vol Down", [0xAF] = "Vol Up",
+  [0xB0] = "Next Track", [0xB1] = "Prev Track", [0xB2] = "Media Stop", [0xB3] = "Play/Pause",
+  [0xBA] = ";", [0xBB] = "=", [0xBC] = ",", [0xBD] = "-", [0xBE] = ".", [0xBF] = "/", [0xC0] = "`",
+  [0xDB] = "[", [0xDC] = "\\", [0xDD] = "]", [0xDE] = "'", [0xE2] = "\\",
+}
+
 local function key_name(k)
   if k == 0 then return "(none)" end
+  if VK_NAMES[k] then return VK_NAMES[k] end
   if (k >= 0x30 and k <= 0x39) or (k >= 0x41 and k <= 0x5A) then return string.char(k) end
   if k >= 0x70 and k <= 0x87 then return "F" .. (k - 0x6F) end
   if k >= 0x60 and k <= 0x69 then return "Num " .. (k - 0x60) end
@@ -164,22 +186,28 @@ local function import(path, j)
   if len <= 0 then status = "Saved " .. path .. " but REAPER cannot read it." return end
   if not r.ValidatePtr2(0, j.track, "MediaTrack*") then status = "Track was deleted. Clip kept at " .. path return end
   r.Undo_BeginBlock()
-  local item = r.AddMediaItemToTrack(j.track)
-  r.SetMediaItemInfo_Value(item, "D_POSITION", j.pos)
-  r.SetMediaItemInfo_Value(item, "D_LENGTH", len)
-  local take = r.AddTakeToMediaItem(item)
-  r.SetMediaItemTake_Source(take, src)
-  r.GetSetMediaItemTakeInfo_String(take, "P_NAME", path:match("[^\\]+$"), true)
-  local markers = read_markers()
-  r.AddProjectMarker2(0, false, j.pos, 0, j.name, -1, 0)
-  for i, dt in ipairs(markers) do
-    r.AddProjectMarker2(0, false, j.pos + math.min(dt, len), 0, j.name .. " " .. i, -1, 0)
-  end
-  r.SetEditCurPos(j.pos + len, true, false)
-  r.UpdateItemInProject(item)
+  r.PreventUIRefresh(1)
+  local ok, err = pcall(function()
+    local item = r.AddMediaItemToTrack(j.track)
+    r.SetMediaItemInfo_Value(item, "D_POSITION", j.pos)
+    r.SetMediaItemInfo_Value(item, "D_LENGTH", len)
+    local take = r.AddTakeToMediaItem(item)
+    r.SetMediaItemTake_Source(take, src)
+    r.GetSetMediaItemTakeInfo_String(take, "P_NAME", path:match("[^\\]+$"), true)
+    local markers = read_markers()
+    r.AddProjectMarker2(0, false, j.pos, 0, j.name, -1, 0)
+    for i, dt in ipairs(markers) do
+      r.AddProjectMarker2(0, false, j.pos + math.min(dt, len), 0, j.name .. " " .. i, -1, 0)
+    end
+    r.SetEditCurPos(j.pos + len, true, false)
+    r.UpdateItemInProject(item)
+    return #markers
+  end)
+  r.PreventUIRefresh(-1)
   r.UpdateArrange()
   r.Undo_EndBlock("ReaCap: import clip", -1)
-  local n = #markers
+  if not ok then error(err, 0) end
+  local n = err
   status = n > 0
     and string.format("Imported %.1fs clip (+%d marker%s).", len, n, n == 1 and "" or "s")
     or string.format("Imported %.1fs clip.", len)
@@ -354,7 +382,7 @@ local function loop()
 
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
-  local vis, open = r.ImGui_Begin(ctx, "ReaCap v1.1.0", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, open = r.ImGui_Begin(ctx, "ReaCap v1.1.1", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
     draw()
     r.ImGui_End(ctx)
