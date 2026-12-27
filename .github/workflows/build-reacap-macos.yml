@@ -1,0 +1,32 @@
+name: Build ReaCap macOS
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ReaCap/source/licecap-silent.patch'
+      - 'ReaCap/source/build-macos.sh'
+      - '.github/workflows/build-reacap-macos.yml'
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ReaCap.app (universal arm64 + x86_64)
+        run: |
+          chmod +x ReaCap/source/build-macos.sh
+          ./ReaCap/source/build-macos.sh
+
+      - name: Verify universal binary
+        run: |
+          file ReaCap/ReaCap.app/Contents/MacOS/licecap
+          lipo -info ReaCap/ReaCap.app/Contents/MacOS/licecap
+
+      - name: Upload ReaCap.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReaCap-macos
+          path: ReaCap/ReaCap.app
+          retention-days: 30

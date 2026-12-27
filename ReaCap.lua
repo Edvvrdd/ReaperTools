@@ -1,6 +1,6 @@
 -- @description ReaCap
 -- @author Ed
--- @version 1.1.1
+-- @version 1.1.2
 -- @about
 --   # ReaCap — LICEcap handler
 --
@@ -13,6 +13,10 @@
 --   Requires ReaImGui and js_ReaScriptAPI (LICEcap window detection, hotkey capture).
 --   LICEcap: https://github.com/justinfrankel/licecap
 -- @changelog
+--   v1.1.2
+--   - Fixed inconsistent capture FPS in bundled LICEcap (DXGI Desktop Duplication with GDI fallback, async LCF encoding thread, 1 ms multimedia timer, and drift-free frame pacing).
+--   - Renamed capture window title from LICEcap to ReaCap.
+--   - Added cross-platform macOS support (Carbon global hotkeys, pthread async LCF, command-file stop/quit, OS-aware paths).
 --   v1.1.1
 --   - Added readable key names for modifiers, arrows, media keys, and punctuation.
 --   - Wrapped clip import in PreventUIRefresh + pcall so undo blocks always close cleanly.
@@ -41,6 +45,8 @@ local SECTION = "ReaCap"
 local EXT = "lcf"
 local DEFAULT_FPS = 30
 local IDC_STOP = 1002 -- LICEcap resource.h
+local IS_MAC = r.GetOS():match("OSX") ~= nil or r.GetOS():match("macOS") ~= nil
+local SEP = IS_MAC and "/" or "\\"
 
 -- ReaperTools palette, 0xRRGGBBAA
 local C = {
@@ -49,13 +55,22 @@ local C = {
   Accent = 0x59BFFFFF, Text = 0xB3B3BFFF, TextDim = 0x6E6E7AFF, Ok = 0x5BD68CFF, Warn = 0xE06060FF,
 }
 
-local script_dir = (debug.getinfo(1, "S").source:match("^@(.*[\\/])") or ""):gsub("/", "\\")
+local script_dir = (debug.getinfo(1, "S").source:match("^@(.*[\\/])") or ""):gsub("[\\/]", SEP)
 
--- Bundled copy first (ReaPack puts it in ReaCap\ next to the script), then an optional
+-- Bundled copy first (ReaPack puts it in ReaCap/ next to the script), then an optional
 -- ExtState "exe" override, then a normal install (no silent mode there).
 local function find_exe()
-  local cands = { r.GetExtState(SECTION, "exe"), script_dir .. "ReaCap\\licecap.exe",
-    "C:\\Program Files (x86)\\LICEcap\\licecap.exe", "C:\\Program Files\\LICEcap\\licecap.exe" }
+  local cands = IS_MAC and {
+    r.GetExtState(SECTION, "exe"),
+    script_dir .. "ReaCap/ReaCap.app/Contents/MacOS/licecap",
+    script_dir .. "ReaCap/LICEcap.app/Contents/MacOS/licecap",
+    "/Applications/LICEcap.app/Contents/MacOS/licecap",
+  } or {
+    r.GetExtState(SECTION, "exe"),
+    script_dir .. "ReaCap\\licecap.exe",
+    "C:\\Program Files (x86)\\LICEcap\\licecap.exe",
+    "C:\\Program Files\\LICEcap\\licecap.exe",
+  }
   for _, p in ipairs(cands) do
     if p ~= "" and r.file_exists(p) then return p end
   end
@@ -119,13 +134,28 @@ end
 -- LICEcap control
 ---------------------------------------------------------------------
 
-local function beside_exe(name) return (exe_path:gsub("[^\\]+$", name)) end
+local function beside_exe(name) return (exe_path:gsub("[^\\/]+$", name)) end
+
+-- Cross-platform stop/quit signal (polled in WM_TIMER); Win32 also gets immediate WM_COMMAND/WM_CLOSE.
+local function send_cmd(cmd)
+  if exe_path then
+    local f = io.open(beside_exe("licecap_cmd.txt"), "w")
+    if f then f:write(cmd .. "\n"); f:close() end
+  end
+  if not IS_MAC and hwnd and r.JS_Window_IsWindow(hwnd) then
+    if cmd == "stop" then r.JS_WindowMessage_Post(hwnd, "WM_COMMAND", IDC_STOP, 0, 0, 0)
+    elseif cmd == "quit" then
+      if job then r.JS_WindowMessage_Post(hwnd, "WM_COMMAND", IDC_STOP, 0, 0, 0) end
+      r.JS_WindowMessage_Post(hwnd, "WM_CLOSE", 0, 0, 0, 0)
+    end
+  end
+end
 
 -- The patched LICEcap reads licecap_rc.txt (vk, dir, ext, fps, prefs, titlems, stopms,
 -- title, filename prefix, marker_vk) beside its exe. Rewritten whenever any setting or project changes.
 local function sync_rc()
   local _, proj = r.EnumProjects(-1)
-  local dir = (proj ~= "" and proj:match("^(.*)[\\/]") or r.GetProjectPath("")) .. "\\Video"
+  local dir = (proj ~= "" and proj:match("^(.*)[\\/]") or r.GetProjectPath("")) .. SEP .. "Video"
   local prefs = (use_title_frame and 1 or 0) + (big_font and 2 or 0)
     + (show_mouse and 4 or 0) + (show_elapsed and 8 or 0) + (use_autostop and 64 or 0)
   local title_clean = title_txt:gsub("[\r\n]+", " ")
@@ -163,20 +193,21 @@ end
 
 local function arm()
   local exe = find_exe()
-  if not exe then status = "licecap.exe not found. Reinstall ReaCap with ReaPack." return end
+  if not exe then
+    status = IS_MAC and "ReaCap.app not found. Reinstall ReaCap with ReaPack." or "licecap.exe not found. Reinstall ReaCap with ReaPack."
+    return
+  end
   exe_path, rc_text, hwnd, job = exe, nil, nil, nil
   local ini = beside_exe("licecap.ini") -- LICEcap only uses an ini that already exists beside the exe
   if not r.file_exists(ini) then local f = io.open(ini, "w"); if f then f:close() end end
+  os.remove(beside_exe("licecap_cmd.txt"))
   sync_rc()
   r.ExecProcess('"' .. exe .. '"', -1)
-  armed, status = true, "Waiting for LICEcap..."
+  armed, status = true, "Waiting for ReaCap..."
 end
 
 local function disarm()
-  if hwnd and r.JS_Window_IsWindow(hwnd) then
-    if job then r.JS_WindowMessage_Post(hwnd, "WM_COMMAND", IDC_STOP, 0, 0, 0) end
-    r.JS_WindowMessage_Post(hwnd, "WM_CLOSE", 0, 0, 0, 0)
-  end
+  if armed then send_cmd("quit") end
   armed, hwnd, job = false, nil, nil
 end
 
@@ -193,7 +224,7 @@ local function import(path, j)
     r.SetMediaItemInfo_Value(item, "D_LENGTH", len)
     local take = r.AddTakeToMediaItem(item)
     r.SetMediaItemTake_Source(take, src)
-    r.GetSetMediaItemTakeInfo_String(take, "P_NAME", path:match("[^\\]+$"), true)
+    r.GetSetMediaItemTakeInfo_String(take, "P_NAME", path:match("[^\\/]+$"), true)
     local markers = read_markers()
     r.AddProjectMarker2(0, false, j.pos, 0, j.name, -1, 0)
     for i, dt in ipairs(markers) do
@@ -217,8 +248,9 @@ end
 local function step()
   if hwnd and not r.JS_Window_IsWindow(hwnd) then armed, hwnd, job, status = false, nil, nil, "LICEcap was closed." return end
   if not hwnd then
-    local h = r.JS_Window_Find("LICEcap", false)
-    if h and h ~= 0 then hwnd, status = h, "Armed. Position LICEcap's frame, then press the hotkey." end
+    local h = r.JS_Window_Find("ReaCap [stopped]", false)
+    if not h or h == 0 then h = r.JS_Window_Find("LICEcap", false) end
+    if h and h ~= 0 then hwnd, status = h, "Armed. Position the capture frame, then press the hotkey." end
     return
   end
   sync_rc()
@@ -234,7 +266,7 @@ local function step()
       }
       status = "Recording... press the hotkey to stop."
     else
-      r.JS_WindowMessage_Post(hwnd, "WM_COMMAND", IDC_STOP, 0, 0, 0)
+      send_cmd("stop")
       status = "Select a track first."
     end
   elseif not rec and job then
@@ -353,7 +385,7 @@ local function draw()
     if r.ImGui_Button(ctx, "Disarm", -1, 36) then disarm() end
   else
     r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), C.ButtonActive)
-    if r.ImGui_Button(ctx, "Arm (open LICEcap)", -1, 36) then arm() end
+    if r.ImGui_Button(ctx, "Arm (open capture frame)", -1, 36) then arm() end
     r.ImGui_PopStyleColor(ctx)
   end
   r.ImGui_EndDisabled(ctx)
@@ -382,7 +414,7 @@ local function loop()
 
   push_theme()
   r.ImGui_SetNextWindowSize(ctx, W, H, r.ImGui_Cond_FirstUseEver())
-  local vis, open = r.ImGui_Begin(ctx, "ReaCap v1.1.1", true, r.ImGui_WindowFlags_NoCollapse())
+  local vis, open = r.ImGui_Begin(ctx, "ReaCap v1.1.2", true, r.ImGui_WindowFlags_NoCollapse())
   if vis then
     draw()
     r.ImGui_End(ctx)
